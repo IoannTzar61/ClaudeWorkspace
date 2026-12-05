@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Обновления панели с GitHub. Ставятся только по команде главной учётки admin.
+#   cw-update --check          узнать последнюю версию (тег vX.Y.Z), записать для панели
+#   cw-update --apply vX.Y.Z   скачать, собрать и поставить версию (с откатом при ошибке)
+#   cw-update --status         показать текущую и последнюю версии
+set -Eeuo pipefail
+umask 022
+. "$(dirname "$(readlink -f "$0")")/cw-common.sh"
+cw_need_root
+export GIT_TERMINAL_PROMPT=0
+
+APP="$CW_ROOT/app"
+BASE="$CW_ROOT/project-base"
+DRAFT="$CW_DATA/project-draft"
+TAG_RE='^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$'
+
+current_version() {
+  if [ -s "$APP/VERSION" ]; then head -c 40 "$APP/VERSION"; return; fi
+  printf 'v%s' "$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$APP/package.json" | head -1)"
+}
+
+remote_tags() {
+  git ls-remote --tags --refs "$CW_REPO.git" | awk -F/ '{print $3}' | grep -E "$TAG_RE" | sort -V
+}
+
+write_state() { # latest error
+  local tmp
+  tmp=$(mktemp "$CW_DATA/.update.XXXXXX")
+  printf '{"repo":"%s","current":"%s","latest":"%s","error":"%s","checkedAt":"%s"}\n' \
+    "$(cw_json_escape "$CW_REPO")" "$(cw_json_escape "$(current_version)")" "$1" "$(cw_json_escape "$2")" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$CW_DATA/update.json"
+}
+
+mode_check() {
+  local tags latest
+  if ! tags=$(timeout 40 git ls-remote --tags --refs "$CW_REPO.git" 2>/dev/null); then
+    write_state "" "GitHub недоступен"; echo "GitHub недоступен" >&2; exit 1
+  fi
+  latest=$(printf '%s\n' "$tags" | awk -F/ '{print $3}' | grep -E "$TAG_RE" | sort -V | tail -1 || true)
+  write_state "$latest" ""
+  echo "Установлена: $(current_version). На GitHub: ${latest:-версий пока нет}."
+}
+
+# Скопировать дерево исходников без .git и сборочных папок.
+copy_tree() { # from to
+  mkdir -p "$2"
+  tar -C "$1" --exclude=.git --exclude=node_modules --exclude=.nuxt --exclude=.output -cf - . | tar -C "$2" -xf -
+}
+
+mode_apply() {
+  local tag=$1 stage next prev rev log note="" step="подготовка"
+  [[ "$tag" =~ $TAG_RE ]] || cw_die "неверная версия: $tag"
+  cw_lock
+  mkdir -p "$CW_LOGS"
+  log="$CW_LOGS/update-$tag-$(date +%Y%m%d-%H%M%S).log"
+  exec > >(tee -a "$log") 2>&1
+  stage="$CW_ROOT/.stage-update"; next="$CW_ROOT/app.next"; prev="$CW_ROOT/app.prev"
+  trap 'cw_op update error "Не удалось на шаге «$step». Работает прежняя версия. Журнал: $log"; rm -rf "$stage" "$next"' ERR
+  cw_op update running "Скачиваю $tag…"
+
+  step="проверка версии"
+  remote_tags | grep -qx "$tag" || { trap - ERR; cw_op update error "Версии $tag нет на GitHub."; exit 1; }
+  step="скачивание"
+  rm -rf "$stage" "$next"
+  git clone -q --depth 1 --branch "$tag" "$CW_REPO.git" "$stage/src"
+  rev=$(git -C "$stage/src" rev-parse HEAD)
+  for f in package.json package-lock.json nuxt.config.ts deploy/bin/cw-update; do
+    [ -f "$stage/src/$f" ] || { trap - ERR; cw_op update error "В версии $tag нет $f — это не сборка панели."; exit 1; }
+  done
+  copy_tree "$stage/src" "$next"
+  printf '%s\n' "$tag" >"$next/VERSION"
+  printf '%s\n' "$rev" >"$next/REVISION"
+
+  step="зависимости"
+  cw_op update running "Ставлю зависимости $tag…"
+  if cmp -s "$next/package-lock.json" "$APP/package-lock.json" && [ -d "$APP/node_modules" ]; then
+    cp -a "$APP/node_modules" "$next/"
+  else
+    (cd "$next" && npm ci --no-audit --no-fund --loglevel=error)
+  fi
+  step="сборка"
+  cw_op update running "Собираю $tag…"
+  (cd "$next" && npm run build)
+
+  step="ожидание ответов Claude"
+  cw_op update running "Собрано. Жду окончания ответов Claude и перезапускаю панель…"
+  cw_wait_runs
+  step="переключение"
+  rm -rf "$prev"
+  mv "$APP" "$prev"
+  mv "$next" "$APP"
+  systemctl restart claude-workspace
+  if ! cw_healthy; then
+    rm -rf "$CW_ROOT/app.failed"; mv "$APP" "$CW_ROOT/app.failed"; mv "$prev" "$APP"
+    systemctl restart claude-workspace || true
+    trap - ERR
+    cw_op update error "Версия $tag не запустилась — вернул прежнюю. Журнал: $log"
+    exit 1
+  fi
+
+  # Новая версия работает. Дальше — обслуживающие файлы; их сбой не откатывает панель.
+  trap - ERR
+  set +e
+  install_support "$APP"
+  # Снимок исходников для черновика. Черновик обновляем, только если в нём нет своих правок.
+  if [ -d "$DRAFT" ] && ! diff -rq "$BASE" "$DRAFT" >/dev/null 2>&1; then
+    note=" Черновик Claude отличается от прежней версии — его не трогал."
+    rm -rf "$BASE.new"; copy_tree "$stage/src" "$BASE.new" && rm -rf "$BASE" && mv "$BASE.new" "$BASE"
+  else
+    rm -rf "$BASE.new"; copy_tree "$stage/src" "$BASE.new" && rm -rf "$BASE" && mv "$BASE.new" "$BASE"
+    if [ -d "$DRAFT" ]; then rm -rf "$DRAFT"; copy_tree "$BASE" "$DRAFT"; chmod 700 "$DRAFT"; fi
+  fi
+  chmod -R u=rwX,go=rX "$BASE"
+  rm -rf "$stage"
+  set -e
+  cw_op update ok "Установлена версия $tag. Обновите страницу (Ctrl+F5).$note"
+  mode_check >/dev/null 2>&1 || true
+  echo "OK: $tag"
+}
+
+# Скрипты, шаблоны и службы из установленной версии.
+install_support() { # app_dir
+  local src=$1 f
+  [ -d "$src/deploy/bin" ] || return 0
+  mkdir -p "$CW_ROOT/bin"
+  for f in "$src"/deploy/bin/*; do install -m 755 "$f" "$CW_ROOT/bin/"; done
+  chmod 644 "$CW_ROOT/bin/cw-common.sh"
+  rm -rf "$CW_ROOT/deploy.new"; cp -a "$src/deploy" "$CW_ROOT/deploy.new"
+  rm -rf "$CW_ROOT/deploy"; mv "$CW_ROOT/deploy.new" "$CW_ROOT/deploy"
+  for f in claude-workspace-update-check.service claude-workspace-update-check.timer; do
+    install -m 644 "$src/deploy/systemd/$f" /etc/systemd/system/
+  done
+  systemctl daemon-reload
+  systemctl enable --now claude-workspace-update-check.timer >/dev/null 2>&1
+  ln -sf "$CW_ROOT/bin/cw-admin" /usr/local/sbin/cw-admin
+  if ! cmp -s "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"; then
+    cp -a "$CW_NGINX/proxy.conf" "$CW_NGINX/proxy.conf.prev"
+    cp "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"
+    if ! systemctl restart claude-workspace-nginx || ! systemctl is-active --quiet claude-workspace-nginx; then
+      mv -f "$CW_NGINX/proxy.conf.prev" "$CW_NGINX/proxy.conf"
+      systemctl restart claude-workspace-nginx || true
+    fi
+  fi
+}
+
+case "${1:-}" in
+  --check) mode_check ;;
+  --apply) mode_apply "${2:?укажите версию, например v0.2.0}" ;;
+  --install-support) install_support "${2:-$APP}" ;;
+  --status) cat "$CW_DATA/update.json" 2>/dev/null || echo "Проверок ещё не было."; echo; echo "Установлена: $(current_version)" ;;
+  *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

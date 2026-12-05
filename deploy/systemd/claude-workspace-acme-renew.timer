@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Claude Workspace certificate renewal
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00
+RandomizedDelaySec=30min
+Persistent=true
+Unit=claude-workspace-acme-renew.service
+
+[Install]
+WantedBy=timers.target

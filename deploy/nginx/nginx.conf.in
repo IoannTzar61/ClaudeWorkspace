@@ -1,0 +1,38 @@
+# Создаётся cw-domain из deploy/nginx/nginx.conf.in. Правки вручную перезапишутся при смене адреса.
+daemon off;
+worker_processes 1;
+pid /run/claude-workspace-nginx/nginx.pid;
+error_log stderr warn;
+events { worker_connections 256; }
+http {
+    include @NGINX@/mime.types;
+    default_type application/octet-stream;
+    server_tokens off;
+    access_log off;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_body_temp_path /run/claude-workspace-nginx/client-body;
+    proxy_temp_path /run/claude-workspace-nginx/proxy;
+    fastcgi_temp_path /run/claude-workspace-nginx/fastcgi;
+    uwsgi_temp_path /run/claude-workspace-nginx/uwsgi;
+    scgi_temp_path /run/claude-workspace-nginx/scgi;
+    # Порт 80: проверки Let's Encrypt для любого имени, остальное — на HTTPS.
+    server {
+        listen 80 default_server;
+        server_name _;
+        location ^~ /.well-known/acme-challenge/ {
+            root @NGINX@/acme-webroot;
+            default_type text/plain;
+            try_files $uri =404;
+        }
+        location / { return 308 https://@HOST@$request_uri; }
+    }
+    server {
+        listen 443 ssl default_server;
+        server_name @HOST@;
+        ssl_certificate /run/credentials/claude-workspace-nginx.service/tls.crt;
+        ssl_certificate_key /run/credentials/claude-workspace-nginx.service/tls.key;
+        if ($host != @HOST@) { return 308 https://@HOST@$request_uri; }
+        add_header Strict-Transport-Security "max-age=86400" always;
+        include @NGINX@/proxy.conf;
+    }
+}

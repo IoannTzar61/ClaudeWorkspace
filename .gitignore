@@ -1,0 +1,12 @@
+node_modules/
+.nuxt/
+.output/
+.workspace-data/
+.env
+.env.*
+!.env.example
+*.log
+*.sqlite
+*.sqlite-*
+VERSION
+REVISION

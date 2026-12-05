@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Обслуживание Claude Workspace (от root):
+#   cw-admin status              версии, службы, адрес
+#   cw-admin setup-link          новая ссылка первого входа (пока администратор не создан)
+#   cw-admin reset-password      задать новый пароль главной учётки admin
+#   cw-admin check               проверить обновления на GitHub
+#   cw-admin update [vX.Y.Z]     поставить последнюю (или указанную) версию
+#   cw-admin domain chat.site.ru перевести панель на домен;  cw-admin domain --ip  — обратно на IP
+#   cw-admin logs                последние записи журнала панели
+set -euo pipefail
+. "$(dirname "$(readlink -f "$0")")/cw-common.sh"
+cw_need_root
+
+setup_link() {
+  # Ключ действует, только пока в панели нет ни одной учётки: это проверяет сама панель.
+  local key
+  key=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+  install -d -m 700 "$CW_DATA"
+  printf '%s' "$key" | sha256sum | cut -c1-64 | tr -d '\n' >"$CW_DATA/setup-token"
+  chmod 600 "$CW_DATA/setup-token"
+  echo "https://${CW_HOST:-<адрес-сервера>}/?key=$key"
+}
+
+reset_password() {
+  local p1 p2 hash
+  IFS= read -r -s -p 'Новый пароль admin (от 12 символов): ' p1 </dev/tty; printf '\n' >/dev/tty
+  IFS= read -r -s -p 'Повторите: ' p2 </dev/tty; printf '\n' >/dev/tty
+  [ "$p1" = "$p2" ] || cw_die "пароли не совпали."
+  [ "${#p1}" -ge 12 ] || cw_die "нужно от 12 символов."
+  hash=$(printf '%s\n' "$p1" | "$CW_NODE/node" "$CW_ROOT/app/scripts/hash-password.mjs")
+  unset p1 p2
+  cw_set_env "$CW_ETC/app.env" WORKSPACE_PASSWORD_HASH "'$hash'"
+  cw_wait_runs
+  systemctl restart claude-workspace
+  cw_healthy && echo "Пароль admin изменён, остальные его сеансы завершены." || cw_die "панель не ответила после перезапуска."
+}
+
+status() {
+  echo "Адрес:     https://${CW_HOST:-?}/"
+  "$CW_ROOT/bin/cw-update" --status 2>/dev/null | tail -1
+  for s in claude-workspace claude-workspace-nginx claude-workspace-update-check.timer claude-workspace-acme-renew.timer; do
+    printf '%-40s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
+  done
+}
+
+case "${1:-}" in
+  status) status ;;
+  setup-link) setup_link ;;
+  reset-password) reset_password ;;
+  check) "$CW_ROOT/bin/cw-update" --check ;;
+  update)
+    tag=${2:-}
+    if [ -z "$tag" ]; then "$CW_ROOT/bin/cw-update" --check >/dev/null; tag=$(sed -n 's/.*"latest":"\([^"]*\)".*/\1/p' "$CW_DATA/update.json"); fi
+    [ -n "$tag" ] || cw_die "на GitHub нет версий."
+    "$CW_ROOT/bin/cw-update" --apply "$tag" ;;
+  domain) shift; "$CW_ROOT/bin/cw-domain" "$@" ;;
+  logs) journalctl -u claude-workspace -n 80 --no-pager ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

@@ -1,0 +1,8 @@
+[Unit]
+Description=Check Claude Workspace updates on GitHub (notify only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/claude-workspace/bin/cw-update --check

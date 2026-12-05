@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Выложить черновик Claude в GitHub (для владельца репозитория, нужен ключ развёртывания с записью).
+#   cw-publish                       ветка draft/ДАТА — проверить и слить на GitHub, затем выпустить релиз
+#   cw-publish --main -m "текст"     сразу в main
+#   cw-publish --main --tag v0.3.0   в main и выпустить версию (панели увидят обновление)
+# Код панели берётся из черновика, install.sh и deploy/ — из рабочей копии репозитория.
+set -euo pipefail
+. "$(dirname "$(readlink -f "$0")")/cw-common.sh"
+cw_need_root
+REPO_DIR=${CW_REPO_DIR:-/root/cw-repo}
+KEY=${CW_DEPLOY_KEY:-/root/.ssh/cw_github_deploy}
+DRAFT="$CW_DATA/project-draft"
+branch="draft/$(date +%Y%m%d-%H%M)"; msg="Правки из черновика $(date +%d.%m.%Y)"; tag=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --main) branch=main ;;
+    --tag) tag=$2; shift ;;
+    -m) msg=$2; shift ;;
+    *) cw_die "неизвестный параметр $1" ;;
+  esac
+  shift
+done
+[ -d "$REPO_DIR/.git" ] || cw_die "нет рабочей копии $REPO_DIR (git clone репозитория)."
+[ -r "$KEY" ] || cw_die "нет ключа $KEY."
+[ -z "$tag" ] || [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || cw_die "версия в виде v1.2.3."
+export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes"
+cd "$REPO_DIR"
+git fetch -q origin
+git checkout -q main 2>/dev/null || true
+git pull -q --ff-only origin main 2>/dev/null || true
+[ "$branch" = main ] || git checkout -q -B "$branch"
+
+rsync -a --delete \
+  --exclude=.git --exclude=node_modules --exclude=.nuxt --exclude=.output --exclude=.workspace-data \
+  --exclude=/deploy/ --exclude=/install.sh --exclude=/VERSION --exclude=/REVISION \
+  --exclude=/LICENSE --exclude=/.gitignore --exclude=/CHANGELOG.md \
+  "$DRAFT/" "$REPO_DIR/"
+if [ -n "$tag" ]; then
+  for f in package.json "$DRAFT/package.json"; do
+    sed -i -E "0,/\"version\": *\"[^\"]*\"/s//\"version\": \"${tag#v}\"/" "$f"
+  done
+fi
+
+"$CW_ROOT/bin/cw-secret-scan" "$REPO_DIR" || cw_die "найдены похожие на секреты строки — выкладка остановлена."
+git add -A
+if git diff --cached --quiet; then echo "Изменений нет."; else git commit -q -m "$msg"; fi
+git push -q origin "$branch"
+if [ -n "$tag" ]; then git tag -a "$tag" -m "$msg"; git push -q origin "$tag"; fi
+[ "$branch" = main ] || git checkout -q main
+echo "Выложено: $branch${tag:+, версия $tag}"

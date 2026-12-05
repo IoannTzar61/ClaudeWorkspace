@@ -1,0 +1,29 @@
+[Unit]
+Description=Claude Workspace
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=claude-workspace
+StateDirectoryMode=0700
+WorkingDirectory=/opt/claude-workspace/app
+Environment="PATH=/opt/claude-workspace/runtime/node/bin:/usr/local/bin:/usr/bin:/bin"
+Environment=NODE_ENV=production
+Environment=NITRO_HOST=127.0.0.1
+Environment=NITRO_PORT=3000
+EnvironmentFile=/etc/claude-workspace/app.env
+ExecStart=/opt/claude-workspace/runtime/node/bin/node .output/server/index.mjs
+Restart=on-failure
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

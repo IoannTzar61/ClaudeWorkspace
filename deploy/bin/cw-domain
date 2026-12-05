@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Адрес панели и HTTPS.
+#   cw-domain chat.example.ru   перевести панель на домен (сертификат Let's Encrypt)
+#   cw-domain --ip              вернуть адрес по IP сервера (короткий сертификат на IP)
+#   cw-domain --install         первичная настройка Nginx при установке
+#   cw-domain --activate        подключить выпущенный сертификат (хук lego при продлении)
+set -Eeuo pipefail
+umask 022
+. "$(dirname "$(readlink -f "$0")")/cw-common.sh"
+cw_need_root
+
+LEGO="$CW_NGINX/bin/lego"
+WEBROOT="$CW_NGINX/acme-webroot"
+UNITS=/etc/systemd/system
+DROPIN="$UNITS/claude-workspace-nginx.service.d/90-portable-tls.conf"
+RENEW="$UNITS/claude-workspace-acme-renew.service"
+
+write_nginx() { # host
+  local host=$1 tmp
+  tmp=$(mktemp "$CW_NGINX/.nginx.conf.XXXXXX")
+  sed -e "s|@HOST@|$host|g" -e "s|@NGINX@|$CW_NGINX|g" "$CW_ROOT/deploy/nginx/nginx.conf.in" >"$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$CW_NGINX/nginx.conf"
+}
+
+write_dropin() { # crt key
+  mkdir -p "$(dirname "$DROPIN")"
+  printf '[Service]\nLoadCredential=tls.crt:%s\nLoadCredential=tls.key:%s\n' "$1" "$2" >"$DROPIN"
+}
+
+write_renew() { # host
+  local profile=""
+  cw_is_ip "$1" && profile="--profile shortlived"
+  sed -e "s|@HOST@|$1|g" -e "s|@PROFILE@|$profile|g" -e "s|@ROOT@|$CW_ROOT|g" -e "s|@ACME@|$CW_ACME|g" \
+    "$CW_ROOT/deploy/systemd/claude-workspace-acme-renew.service.in" >"$RENEW"
+}
+
+# Конфигурацию проверяет сама служба (ExecStartPre: nginx -t) — снаружи сертификата ещё может не быть.
+restart_nginx() {
+  systemctl daemon-reload
+  systemctl restart claude-workspace-nginx
+  sleep 1
+  systemctl is-active --quiet claude-workspace-nginx
+}
+
+issue() { # host — сертификат Let's Encrypt через проверку HTTP на порту 80
+  local host=$1 profile=()
+  cw_is_ip "$host" && profile=(--profile shortlived)
+  mkdir -p "$CW_ACME" "$WEBROOT"
+  "$LEGO" run --server letsencrypt --accept-tos --account-id workspace --path "$CW_ACME" \
+    --domains "$host" "${profile[@]}" --http --http.webroot "$WEBROOT" --no-random-sleep
+  [ -s "$CW_ACME/certificates/$host.crt" ] && [ -s "$CW_ACME/certificates/$host.key" ]
+}
+
+le_cert() { # host — подключить сертификат Let's Encrypt
+  write_dropin "$CW_ACME/certificates/$1.crt" "$CW_ACME/certificates/$1.key"
+}
+
+selfsigned() { # host — временный самоподписанный, пока Let's Encrypt недоступен
+  local host=$1 dir="$CW_ACME/selfsigned" san
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  if cw_is_ip "$host"; then san="IP:$host"; else san="DNS:$host"; fi
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 \
+    -subj "/CN=$host" -addext "subjectAltName=$san" \
+    -keyout "$dir/$host.key" -out "$dir/$host.crt" 2>/dev/null
+  chmod 600 "$dir/$host.key"
+  write_dropin "$dir/$host.crt" "$dir/$host.key"
+}
+
+mode_activate() {
+  local host=${CW_HOST:-}
+  [ -n "$host" ] && [ -s "$CW_ACME/certificates/$host.crt" ] || exit 0
+  le_cert "$host"
+  restart_nginx
+}
+
+mode_install() {
+  local host=${CW_HOST:?нет CW_HOST в install.env}
+  write_nginx "$host"
+  write_renew "$host"
+  if [ -s "$CW_ACME/certificates/$host.crt" ]; then le_cert "$host"; else selfsigned "$host"; fi
+  restart_nginx
+  if issue "$host"; then
+    le_cert "$host"
+    restart_nginx
+    echo "HTTPS: сертификат Let's Encrypt для $host."
+  else
+    echo "ВНИМАНИЕ: Let's Encrypt не выдал сертификат (закрыт порт 80?). Работает временный самоподписанный:"
+    echo "браузер один раз предупредит. Таймер продления будет пробовать снова каждые 6 часов."
+  fi
+  systemctl enable --now claude-workspace-acme-renew.timer >/dev/null 2>&1 || true
+}
+
+mode_change() { # новый адрес (домен или IP)
+  local new=$1 old=${CW_HOST:-} ip=${CW_IP:-} bk resolved
+  cw_lock
+  cw_op domain running "Перевожу панель на $new…"
+  trap 'cw_op domain error "Сбой при смене адреса. Настройки возвращены, подробности в журнале на сервере."' ERR
+  if ! cw_is_ip "$new"; then
+    [ -n "$ip" ] || ip=$(cw_public_ip) || true
+    resolved=$(getent ahostsv4 "$new" | awk '{print $1}' | sort -u | tr '\n' ' ')
+    if [ -z "$resolved" ]; then
+      trap - ERR; cw_op domain error "Домен $new пока не находится в DNS. Создайте A-запись на $ip и подождите 5–30 минут."; exit 1
+    fi
+    if [ -n "$ip" ] && [[ " $resolved" != *" $ip "* ]]; then
+      trap - ERR; cw_op domain error "A-запись $new указывает на ${resolved% }, а адрес сервера $ip. Исправьте запись у регистратора."; exit 1
+    fi
+  fi
+  bk=$(mktemp -d /run/cw-domain-backup.XXXXXX)
+  for f in "$CW_NGINX/nginx.conf" "$DROPIN" "$RENEW" "$CW_ETC/app.env" "$CW_ETC/install.env"; do
+    [ -f "$f" ] && cp -a "$f" "$bk/$(echo "$f" | tr / _)"
+  done
+  restore() {
+    for f in "$CW_NGINX/nginx.conf" "$DROPIN" "$RENEW" "$CW_ETC/app.env" "$CW_ETC/install.env"; do
+      [ -f "$bk/$(echo "$f" | tr / _)" ] && cp -a "$bk/$(echo "$f" | tr / _)" "$f"
+    done
+    systemctl daemon-reload; systemctl restart claude-workspace-nginx || true
+    systemctl restart claude-workspace || true
+  }
+  # 1. Порт 80 отвечает на проверки для любого имени (старый адрес пока остаётся главным).
+  [ -n "$old" ] && write_nginx "$old" && restart_nginx
+  # 2. Сертификат для нового адреса.
+  if ! issue "$new"; then
+    trap - ERR; restore
+    cw_op domain error "Let's Encrypt не выдал сертификат для $new. Проверьте A-запись и что порт 80 открыт снаружи. Адрес не изменён."
+    exit 1
+  fi
+  # 3. Nginx на новый адрес.
+  write_nginx "$new"; le_cert "$new"; write_renew "$new"
+  restart_nginx || { trap - ERR; restore; cw_op domain error "Nginx не запустился с новым адресом. Адрес не изменён."; exit 1; }
+  # 4. Панель принимает вход только с нового адреса.
+  cw_set_env "$CW_ETC/app.env" WORKSPACE_ORIGIN "https://$new"
+  cw_set_env "$CW_ETC/install.env" CW_HOST "$new"
+  cw_op domain running "Сертификат получен. Жду окончания ответов Claude и перезапускаю панель…"
+  cw_wait_runs
+  systemctl restart claude-workspace
+  if ! cw_healthy; then trap - ERR; restore; cw_op domain error "Панель не запустилась с новым адресом. Адрес не изменён."; exit 1; fi
+  trap - ERR
+  rm -rf "$bk"
+  cw_op domain ok "Панель работает по адресу https://$new/ — откройте его и войдите заново."
+  echo "Готово: https://$new/"
+}
+
+case "${1:-}" in
+  --activate) mode_activate ;;
+  --install) mode_install ;;
+  --ip)
+    ip=${2:-${CW_IP:-}}; [ -n "$ip" ] || ip=$(cw_public_ip) || cw_die "не удалось определить IP сервера."
+    cw_is_ip "$ip" || cw_die "неверный IP: $ip"
+    mode_change "$ip" ;;
+  ''|-h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)
+    d=$(printf '%s' "$1" | tr 'A-Z' 'a-z'); d=${d%.}
+    [[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]] || cw_die "неверный домен: $1"
+    mode_change "$d" ;;
+esac

@@ -1,0 +1,11 @@
+# Создаётся cw-domain из deploy/systemd/claude-workspace-acme-renew.service.in.
+[Unit]
+Description=Renew Claude Workspace HTTPS certificate
+Requires=claude-workspace-nginx.service
+After=claude-workspace-nginx.service network-online.target
+
+[Service]
+Type=oneshot
+UMask=0022
+PrivateTmp=yes
+ExecStart=@ROOT@/nginx/bin/lego run --server letsencrypt --accept-tos --account-id workspace --path @ACME@ --domains @HOST@ @PROFILE@ --http --http.webroot @ROOT@/nginx/acme-webroot --deploy-hook "@ROOT@/bin/cw-domain --activate"

@@ -1,0 +1,23 @@
+{
+  "name": "claude-workspace",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.15 <25"
+  },
+  "scripts": {
+    "dev": "nuxt dev --host 127.0.0.1",
+    "build": "nuxt build",
+    "start": "node .output/server/index.mjs",
+    "hash-password": "node scripts/hash-password.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.332",
+    "@node-rs/argon2": "2.2.2",
+    "nuxt": "4.7.0",
+    "vue": "3.5.46",
+    "vue-router": "4.6.5",
+    "zod": "4.6.7"
+  }
+}

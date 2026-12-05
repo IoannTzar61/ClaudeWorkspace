@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Применить черновик Claude (/var/lib/claude-workspace/project-draft) к рабочей панели.
+#   apply-draft          показать изменения и спросить
+#   apply-draft --yes    без вопроса
+# Перед заменой делается копия, при ошибке сборки или запуска — откат.
+set -euo pipefail
+. "$(dirname "$(readlink -f "$0")")/cw-common.sh"
+cw_need_root
+DRAFT="$CW_DATA/project-draft"
+BASE="$CW_ROOT/project-base"
+APP="$CW_ROOT/app"
+BK="$CW_ROOT/backups/$(date +%Y%m%d-%H%M%S)"
+PARTS="app server shared docs test tests README.md CLAUDE.md nuxt.config.ts"
+
+[ -d "$DRAFT" ] || cw_die "черновика нет."
+echo "== Изменения =="; diff -rq "$BASE" "$DRAFT" || true
+if [ "${1:-}" != --yes ]; then read -rp "Применить? [y/N] " a; [ "$a" = y ] || exit 0; fi
+cw_lock
+
+mkdir -p "$BK"
+cp -a "$APP" "$BK/app"; cp -a "$BASE" "$BK/project-base"
+echo "Бэкап: $BK"
+# Храним 5 последних копий.
+ls -1dt "$CW_ROOT"/backups/[0-9]*-[0-9]*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+
+for p in $PARTS; do
+  [ -e "$DRAFT/$p" ] || continue
+  cp -r --preserve=timestamps "$DRAFT/$p" "$APP/"
+  cp -r --preserve=timestamps "$DRAFT/$p" "$BASE/"
+done
+chown -R root:root "$APP" "$BASE"
+chmod -R u=rwX,go=rX "$BASE"
+
+restore() {
+  echo "!! Ошибка, откат"
+  rm -rf "$APP" "$BASE"
+  cp -a "$BK/app" "$APP"; cp -a "$BK/project-base" "$BASE"
+  systemctl restart claude-workspace
+  exit 1
+}
+
+( cd "$APP" && npm run build ) || restore
+printf 'draft-%s\n' "$(date +%Y%m%d-%H%M)" >"$APP/REVISION"
+cw_wait_runs
+systemctl restart claude-workspace
+cw_healthy || restore
+echo "OK: применено"
