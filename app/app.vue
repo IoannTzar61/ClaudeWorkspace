@@ -135,7 +135,8 @@ type ConnectionStatus = AssistantStatus & {
 
 type ProjectMode = 'read' | 'edit' | 'server' | 'auto' | 'auto-full'
 type ToolStep = { tool: string; detail: string }
-type DiagnosticApproval = { id: string; action: string; title?: string; description: string; canTrust?: boolean }
+type DiagnosticApproval = { id: string; action: string; title?: string; description: string; canTrust?: boolean; canAlways?: boolean }
+type ApprovalScope = 'once' | 'turn' | 'always'
 type PendingApproval = DiagnosticApproval & { busy: boolean; error: string }
 type ProjectRun = { chatId: string; steps: ToolStep[]; approvals: PendingApproval[] }
 
@@ -424,6 +425,10 @@ const projectToolLabels: Partial<Record<string, string>> = {
   Diagnostics: 'Диагностика',
   Shell: 'Команда',
   ShareFile: 'Отдача файла',
+  Skill: 'Навык',
+  Connector: 'Коннектор',
+  WebFetch: 'Страница в интернете',
+  WebSearch: 'Поиск в интернете',
 }
 const diagnosticLabels: Partial<Record<string, string>> = {
   services: 'Проверить состояние служб',
@@ -1408,7 +1413,8 @@ async function attachToRun(chatId: string) {
     chatId, content: '', answer: '', files: [], shared: [], attached: true, background: info.background,
     previousMessageIds: new Set(messages.value.map(message => message.id)),
   }
-  projectRun.value = info.mode !== 'chat' ? { chatId, steps: [], approvals: [] } : null
+  // И в «Обычном чате»: там подтверждаются веб-запросы и коннекторы.
+  projectRun.value = { chatId, steps: [], approvals: [] }
   const run = projectRun.value
   streamController = controller
   stopRequested = false
@@ -2250,10 +2256,11 @@ async function readReply(
   return streamError
 }
 
-async function respondToApproval(approval: PendingApproval, allow: boolean, trustTurn = false) {
+async function respondToApproval(approval: PendingApproval, allow: boolean, scope: ApprovalScope = 'once') {
   const run = activeProjectRun.value
   if (!run?.approvals.includes(approval) || approval.busy) return
-  if (trustTurn && (!allow || !approval.canTrust)) return
+  if (scope === 'turn' && (!allow || !approval.canTrust)) return
+  if (scope === 'always' && (!allow || !approval.canAlways)) return
   const version = workspaceVersion
   approval.busy = true
   approval.error = ''
@@ -2261,7 +2268,7 @@ async function respondToApproval(approval: PendingApproval, allow: boolean, trus
     const response = await fetch('/api/project/approvals/' + encodeURIComponent(approval.id), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(trustTurn ? { allow: true, scope: 'turn' } : { allow }),
+      body: JSON.stringify(scope === 'once' ? { allow } : { allow: true, scope }),
       credentials: 'same-origin',
       cache: 'no-store',
     })
@@ -2598,7 +2605,173 @@ function pendingLabel(file: PendingFile) {
   return formatBytes(file.size)
 }
 
+// ---------- Слеш-команды ----------
+// Команды панели выполняются здесь, без модели и без расхода токенов. «/имя» навыка уходит на сервер,
+// там подставляется текст навыка (server/utils/skills.ts). «//текст» — обычный текст, начинающийся с «/».
+type SlashSuggestion = { name: string; hint: string }
+type SkillInfo = { name: string; description: string; builtin?: boolean }
+const panelCommandList: SlashSuggestion[] = [
+  { name: 'help', hint: 'Список команд' },
+  { name: 'new', hint: 'Новый чат' },
+  { name: 'clear', hint: 'Новый чат (как /new)' },
+  { name: 'model', hint: 'Модель: opus | sonnet | haiku | auto' },
+  { name: 'effort', hint: 'Глубина: low | medium | high' },
+  { name: 'mode', hint: 'Режим: chat | read | edit | server | auto | auto-full' },
+  { name: 'usage', hint: 'Расход и лимиты' },
+  { name: 'cost', hint: 'Расход и лимиты (как /usage)' },
+  { name: 'stop', hint: 'Остановить текущий ответ' },
+  { name: 'skills', hint: 'Список навыков' },
+  { name: 'connectors', hint: 'Коннекторы с «Разрешать всегда»; reset — сбросить' },
+]
+const skillList = ref<SkillInfo[]>([])
+let skillsLoadedAt = 0
+const commandNotice = ref('')
+const slashIndex = ref(0)
+const commandPattern = /^\/([a-z0-9][a-z0-9-]{0,39})(?:\s+([\s\S]*))?$/
+
+async function loadSkills(force = false) {
+  if (!force && Date.now() - skillsLoadedAt < 60_000) return
+  skillsLoadedAt = Date.now()
+  try {
+    skillList.value = (await request<{ skills: SkillInfo[] }>('/api/commands')).skills
+  } catch (caught) {
+    expireSession(caught)
+  }
+}
+
+const slashSuggestions = computed<SlashSuggestion[]>(() => {
+  const match = /^\/([a-z0-9-]*)$/.exec(draft.value)
+  if (!match) return []
+  const prefix = match[1] ?? ''
+  return [
+    ...panelCommandList,
+    ...skillList.value.map(skill => ({
+      name: skill.name,
+      hint: (skill.builtin ? 'Встроенный навык' : 'Навык') + (skill.description ? ': ' + skill.description : ''),
+    })),
+  ].filter(item => item.name.startsWith(prefix)).slice(0, 14)
+})
+watch(() => draft.value.startsWith('/'), (slash) => { if (slash) void loadSkills() })
+watch(slashSuggestions, () => { slashIndex.value = 0 })
+
+function pickSuggestion(item: SlashSuggestion) {
+  draft.value = '/' + item.name + ' '
+  void nextTick(() => composer.value?.focus())
+}
+
+const effortAliases: Record<string, EffortChoice> = {
+  low: 'low', medium: 'medium', high: 'high', быстро: 'low', вдумчиво: 'medium', глубоко: 'high',
+}
+
+/** true — команда обработана панелью (или отклонена); false — отправить как сообщение (навык). */
+async function runSlashCommand(text: string): Promise<boolean> {
+  const match = commandPattern.exec(text)
+  if (!match) return false
+  const name = match[1]!
+  const arg = (match[2] ?? '').trim().toLowerCase()
+  if (!panelCommandList.some(command => command.name === name)) {
+    await loadSkills(true)
+    if (skillList.value.some(skill => skill.name === name)) return false
+    error.value = `Неизвестная команда /${name}. Список — /help. Чтобы отправить текст, начинающийся с «/», начните его с «//».`
+    return true
+  }
+  const fail = (message: string) => { error.value = message; return true }
+  const done = (notice = '') => {
+    draft.value = ''
+    draftsByChat.delete(activeId.value)
+    error.value = ''
+    commandNotice.value = notice
+    return true
+  }
+  const busy = 'Дождитесь окончания ответа или остановите его командой /stop.'
+  switch (name) {
+    case 'help':
+      await loadSkills(true)
+      return done('Команды панели:\n' + panelCommandList.map(item => '/' + item.name + ' — ' + item.hint).join('\n')
+        + (skillList.value.length ? '\n\nНавыки:\n' + skillList.value.map(skill => '/' + skill.name
+          + (skill.description ? ' — ' + skill.description : '')).join('\n') : '')
+        + '\n\nТекст, начинающийся с «/», отправляйте с двумя слешами: //etc/hosts')
+    case 'new':
+    case 'clear':
+      done()
+      await createChat(activeChat.value?.groupId)
+      return true
+    case 'model': {
+      if (outgoing.value) return fail(busy)
+      const value = (arg === 'auto' || arg === '' ? '' : arg) as ModelChoice
+      if (!visibleModels.value.some(option => option.value === value)) {
+        return fail('Модели «' + arg + '» нет или она недоступна учётке. Доступны: '
+          + visibleModels.value.map(option => option.value || 'auto').join(', ') + '.')
+      }
+      selectedModel.value = value
+      void rememberChatSettings()
+      return done('Модель: ' + (visibleModels.value.find(option => option.value === value)?.label ?? value) + '.')
+    }
+    case 'effort': {
+      if (outgoing.value) return fail(busy)
+      const value = effortAliases[arg]
+      const option = visibleEfforts.value.find(item => item.value === value)
+      if (!option) return fail('Укажите глубину: ' + visibleEfforts.value.map(item => item.value).join(', ') + '.')
+      selectedEffort.value = option.value
+      void rememberChatSettings()
+      return done('Глубина: ' + option.label + '.')
+    }
+    case 'mode': {
+      if (outgoing.value) return fail(busy)
+      const value = arg === 'chat' ? '' : arg
+      const option = visibleModes.value.find(item => item.value === value)
+      if (!option || (value && !projectAvailable.value)) {
+        return fail('Режима «' + arg + '» нет или он недоступен. Доступны: '
+          + (projectAvailable.value ? visibleModes.value.map(item => item.value || 'chat') : ['chat']).join(', ') + '.')
+      }
+      projectMode.value = option.value as ProjectMode | ''
+      void rememberChatSettings()
+      return done('Режим: ' + option.label + '.')
+    }
+    case 'usage':
+    case 'cost':
+      if (!canSeeUsage.value) return fail('Учётке не разрешено смотреть расход.')
+      done()
+      openSettings('usage')
+      return true
+    case 'stop':
+      if (!outgoing.value || outgoing.value.chatId !== activeId.value) return done('Сейчас в этом чате нет ответа.')
+      done()
+      await stopReply()
+      return true
+    case 'skills':
+      await loadSkills(true)
+      return done((skillList.value.length
+        ? 'Навыки:\n' + skillList.value.map(skill => '/' + skill.name + (skill.builtin ? ' (встроенный)' : '')
+          + (skill.description ? ' — ' + skill.description : '')).join('\n')
+        : 'Навыков пока нет.')
+        + '\n\nСвой навык можно создать командой /skill-creator <что он должен делать> (режим «Сервер»). '
+        + 'Навыки хранятся в /opt/claude-workspace/skills/<имя>/SKILL.md, вне сборки и исходников панели.')
+    case 'connectors': {
+      try {
+        if (arg === 'reset') {
+          await request('/api/connectors', 'DELETE')
+          return done('Разрешения «Разрешать всегда» для коннекторов сброшены: каждый вызов снова будет спрашивать подтверждение.')
+        }
+        const { allowed } = await request<{ allowed: { server: string; tool: string }[] }>('/api/connectors')
+        return done((allowed.length
+          ? 'Разрешено всегда:\n' + allowed.map(item => item.server.replace(/^claude\.ai\s+/i, '') + ' → '
+            + item.tool.replace(/^mcp__.+?__/, '')).join('\n') + '\n\nСбросить: /connectors reset'
+          : 'Ни одному инструменту коннекторов не разрешено работать без подтверждения.')
+          + '\n\nКоннекторы подключаются на claude.ai → Настройки → Коннекторы и работают во всех режимах проекта, а в «Обычном чате» — только у администраторов.')
+      } catch (caught) {
+        if (!expireSession(caught)) error.value = errorText(caught, 'Не удалось получить настройки коннекторов.')
+        return true
+      }
+    }
+  }
+  return false
+}
+
 async function sendMessage() {
+  const typed = draft.value.trim()
+  if (activeId.value && typed.startsWith('/') && !typed.startsWith('//') && await runSlashCommand(typed)) return
+  commandNotice.value = ''
   if (!canSend.value) return
   const chatId = activeId.value
   const content = draft.value.trim()
@@ -2618,7 +2791,7 @@ async function sendMessage() {
   pendingByChat.set(chatId, pendingList(chatId).filter(file => !sending.includes(file)))
   const current = chats.value.find(chat => chat.id === chatId)
   if (current) current.settings = { mode: project || 'chat', model: selectedModel.value, effort: selectedEffort.value }
-  projectRun.value = project ? { chatId, steps: [], approvals: [] } : null
+  projectRun.value = { chatId, steps: [], approvals: [] }
   const run = projectRun.value
   streamController = controller
   stopRequested = false
@@ -2722,6 +2895,22 @@ async function stopReply() {
 }
 
 function onComposerKey(event: KeyboardEvent) {
+  const suggestions = slashSuggestions.value
+  if (suggestions.length && !event.isComposing) {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const step = event.key === 'ArrowDown' ? 1 : -1
+      slashIndex.value = (slashIndex.value + step + suggestions.length) % suggestions.length
+      return
+    }
+    const selected = suggestions[slashIndex.value] ?? suggestions[0]!
+    // Tab всегда дополняет; Enter дополняет, пока имя команды введено не полностью.
+    if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && draft.value !== '/' + selected.name)) {
+      event.preventDefault()
+      pickSuggestion(selected)
+      return
+    }
+  }
   if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing) return
   // На телефоне Enter переносит строку: другого способа на экранной клавиатуре нет. Отправка — кнопкой.
   if (window.matchMedia('(pointer: coarse)').matches) return
@@ -3251,13 +3440,14 @@ onBeforeUnmount(() => {
             </ol>
             <div v-for="approval in activeProjectRun.approvals" :key="approval.id" class="project-approval" role="group" :aria-label="approvalTitle(approval)">
               <strong>{{ approvalTitle(approval) }}</strong>
-              <pre v-if="approval.action === 'shell'" class="project-approval-command"><code>{{ approval.description }}</code></pre>
+              <pre v-if="approval.action === 'shell' || approval.action === 'connector'" class="project-approval-command"><code>{{ approval.description }}</code></pre>
               <p v-else>{{ approval.description }}</p>
               <p v-if="approval.error" class="project-approval-error" role="alert">{{ approval.error }}</p>
               <div class="project-approval-actions">
                 <button class="button connection-refresh" type="button" :disabled="approval.busy" @click="respondToApproval(approval, false)">Отклонить</button>
-                <button class="button primary" type="button" :disabled="approval.busy" @click="respondToApproval(approval, true)">Разрешить</button>
-                <button v-if="approval.canTrust" class="button project-approval-trust" type="button" :disabled="approval.busy" title="Остальные команды этого ответа выполнятся без вопросов" @click="respondToApproval(approval, true, true)">Разрешить всё до конца ответа</button>
+                <button class="button primary" type="button" :disabled="approval.busy" @click="respondToApproval(approval, true)">{{ approval.canAlways ? 'Разрешить один раз' : 'Разрешить' }}</button>
+                <button v-if="approval.canTrust" class="button project-approval-trust" type="button" :disabled="approval.busy" title="Остальные команды этого ответа выполнятся без вопросов" @click="respondToApproval(approval, true, 'turn')">Разрешить всё до конца ответа</button>
+                <button v-if="approval.canAlways" class="button project-approval-trust" type="button" :disabled="approval.busy" title="Этот инструмент коннектора больше не будет спрашивать подтверждение. Сбросить: /connectors reset" @click="respondToApproval(approval, true, 'always')">Разрешать всегда</button>
               </div>
             </div>
           </section>
@@ -3274,6 +3464,22 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="activeId" class="composer-container">
+        <div v-if="commandNotice" class="command-notice" role="status">
+          <pre>{{ commandNotice }}</pre>
+          <button type="button" class="pending-remove" aria-label="Закрыть" @click="commandNotice = ''">×</button>
+        </div>
+        <ul v-if="slashSuggestions.length" class="slash-suggestions" role="listbox" aria-label="Команды">
+          <li
+            v-for="(item, index) in slashSuggestions"
+            :key="item.name"
+            role="option"
+            :aria-selected="index === slashIndex"
+            :class="{ active: index === slashIndex }"
+            @mousedown.prevent="pickSuggestion(item)"
+          >
+            <strong>/{{ item.name }}</strong> <span>{{ item.hint }}</span>
+          </li>
+        </ul>
         <form class="composer" @submit.prevent="sendMessage">
           <ul v-if="pendingFiles.length" class="pending-files" aria-label="Приложенные файлы">
             <li v-for="file in pendingFiles" :key="file.key" class="pending-file" :class="'pending-' + file.status">
@@ -3362,7 +3568,7 @@ onBeforeUnmount(() => {
           <span v-else-if="outgoing?.background && outgoing.chatId === activeId" id="composer-help" class="background-note" role="status">
             ⇩ Ответ идёт в фоне на сервере: можно закрыть вкладку или перезагрузить компьютер. Когда вернётесь, откройте этот чат — результат будет здесь.
           </span>
-          <span v-else id="composer-help">{{ outgoing ? 'Claude отвечает… Если нужно закрыть браузер — нажмите «В фон».' : uploading ? 'Загружаем файлы…' : 'Enter — отправить · Shift+Enter — новая строка · Ctrl+V — скриншот' }}</span>
+          <span v-else id="composer-help">{{ outgoing ? 'Claude отвечает… Если нужно закрыть браузер — нажмите «В фон».' : uploading ? 'Загружаем файлы…' : 'Enter — отправить · Shift+Enter — новая строка · Ctrl+V — скриншот · / — команды' }}</span>
           <span v-if="projectNote" id="project-note" :class="{ 'project-note-danger': projectMode === 'auto-full' }">{{ projectNote }}</span>
           <span v-if="serverBusyNote" class="server-busy-note" role="status">{{ serverBusyNote }}</span>
           <span
@@ -4382,6 +4588,32 @@ onBeforeUnmount(() => {
 .project-approval-command { margin: 6px 0 8px; padding: 8px 10px; max-height: 260px; overflow: auto; border-radius: 6px; background: var(--code-bg); color: var(--code-ink); font: .82rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-approval-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .project-approval-trust { border-color: var(--warn-line); color: var(--warn-ink); }
+.command-notice {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  max-width: 860px;
+  margin: 0 auto 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.command-notice pre { flex: 1; margin: 0; white-space: pre-wrap; font: inherit; font-size: .88rem; max-height: 40vh; overflow: auto; }
+.slash-suggestions {
+  max-width: 860px;
+  max-height: 260px;
+  margin: 0 auto 6px;
+  padding: 4px;
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.slash-suggestions li { padding: 5px 8px; border-radius: 6px; cursor: pointer; font-size: .88rem; }
+.slash-suggestions li span { color: var(--muted, inherit); opacity: .8; }
+.slash-suggestions li.active, .slash-suggestions li:hover { background: var(--soft); }
 .project-steps-history { margin: 0 0 2px; }
 .project-steps-history summary { cursor: pointer; color: var(--muted); font-size: .82rem; user-select: none; }
 .project-steps-history[open] summary { margin-bottom: 4px; }

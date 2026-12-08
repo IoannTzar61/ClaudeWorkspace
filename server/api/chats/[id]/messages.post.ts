@@ -20,16 +20,18 @@ import {
 import { recordUsage } from '../../../utils/usage'
 import { enforcePermissions, releaseAnswer, reserveAnswer } from '../../../utils/users'
 import { agentForChat } from '../../../utils/agents'
+import { parseSlashCommand, skillPrompt } from '../../../utils/skills'
+import { allowConnectorAlways, connectorAlwaysAllowed } from '../../../utils/connectors'
 
 /** Чаты, где идёт ответ; значение — принадлежит ли чат главной учётке. */
 const activeChats = new Map<string, boolean>()
 const encoder = new TextEncoder()
 
-// Внутренние таймауты в assistant.ts: 300 с / 570 с / 7170 с. Внешний на 30 с больше,
+// Внутренние таймауты в assistant.ts: 570 с (чат и проект) / 7170 с. Внешний на 30 с больше,
 // чтобы ответ завершался внутренним таймаутом и успевал сохранить частичный текст.
-// Временно 2 ч для Сервер/AUTO (лимит 400 действий). Вернуть: 1_800_000.
+// Временно 2 ч для Сервер/AUTO (был лимит 400 действий, сейчас 150). Вернуть: 1_800_000.
 function outerTimeout(project: ProjectMode | undefined) {
-  return isShellMode(project) ? 7_200_000 : project ? 600_000 : 330_000
+  return isShellMode(project) ? 7_200_000 : 600_000
 }
 
 function isTimeout(failure: unknown) {
@@ -60,6 +62,17 @@ export default defineEventHandler(async (event) => {
   const effort = record.effort as EffortChoice | undefined
   if (effort !== undefined && !effortChoices.includes(effort)) {
     throw createError({ statusCode: 400, message: 'Неизвестный уровень вовлечённости.' })
+  }
+  // Слеш-команды: команды панели выполняет браузер, навыки (/имя) раскрываются здесь, до вызова модели.
+  const command = parseSlashCommand(prompt)
+  if (command.kind === 'panel') {
+    throw createError({ statusCode: 400, message: `Команда /${command.name} выполняется в панели, а не отправляется Claude. Обновите страницу.` })
+  }
+  if (command.kind === 'unknown') {
+    throw createError({
+      statusCode: 400,
+      message: `Неизвестная команда /${command.name}. Список — /help. Чтобы отправить текст, начинающийся с «/», начните его с «//».`,
+    })
   }
   // Сразу в фон: браузер сообщил, что не будет ждать ответа.
   const startInBackground = record.background === true
@@ -96,7 +109,8 @@ export default defineEventHandler(async (event) => {
   const reservation = reserveAnswer(user.id)
   let runAssistant: typeof streamAssistant
   let history: ConversationLine[] | undefined
-  let modelPrompt = prompt
+  // В истории чата остаётся то, что ввёл пользователь (/имя аргументы), а модель получает текст навыка.
+  let modelPrompt = command.kind === 'skill' ? skillPrompt(command.skill, command.args) : command.text
   let modelBlocks: ModelBlock[] = []
   try {
     const assistant = await prepareAssistant()
@@ -116,7 +130,7 @@ export default defineEventHandler(async (event) => {
     if (uploads.length) {
       const prepared = attachmentsForModel(uploads, isShellMode(project))
       modelBlocks = prepared.blocks
-      modelPrompt = (prompt || 'Посмотри приложенные файлы.') + '\n\n' + prepared.note
+      modelPrompt = (modelPrompt || 'Посмотри приложенные файлы.') + '\n\n' + prepared.note
     }
     const messageId = recordMessage(chat.id, 'user', prompt, undefined, uploads.map(file => file.name).join(', '))
     linkAttachments(uploads.map(file => file.id), messageId)
@@ -188,8 +202,14 @@ export default defineEventHandler(async (event) => {
           })
         },
         onToolUse: (tool, detail) => send({ type: 'tool', tool, detail }),
-        approveDiagnostic: project && project !== 'read'
-          ? createProjectApprover(tokenHash, user.id, abort.signal, send) : undefined,
+        // Подтверждения нужны во всех режимах: в «Обычном чате» их спрашивают веб и коннекторы.
+        approveDiagnostic: createProjectApprover(tokenHash, user.id, abort.signal, send),
+        // Коннекторы — аккаунты владельца подписки: в «Обычном чате» только для администраторов
+        // (обычные учётки по умолчанию имеют только этот режим). В режимах проекта — как раньше.
+        connectors: project || user.role === 'admin' ? {
+          allowed: (server, tool) => connectorAlwaysAllowed(user.id, server, tool),
+          remember: (server, tool) => allowConnectorAlways(user.id, server, tool),
+        } : undefined,
       })
       abort.signal.throwIfAborted()
       const answerId = recordMessage(chat.id, 'assistant', result.text, result.sessionId)

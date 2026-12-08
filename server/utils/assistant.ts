@@ -8,8 +8,8 @@ import { promisify } from 'node:util'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { getConnectionSettings } from './connection-settings'
 import type { ModelBlock } from './attachments'
-import type { ApprovalAsk } from './project-approval'
-import { isShellMode, projectSdkOptions, type ProjectMode } from './project-sdk'
+import type { ApprovalAsk, ApprovalDecision } from './project-approval'
+import { chatSdkOptions, isShellMode, projectSdkOptions, type ConnectorPermissions, type ProjectMode } from './project-sdk'
 import { invalidatePlanLimits, noteRateLimitRejection, usageFromResult, type TurnUsage } from './usage'
 
 export type ConversationLine = { role: 'user' | 'assistant'; content: string }
@@ -34,7 +34,9 @@ type AssistantRequest = {
   onDelta: (text: string) => void
   project?: ProjectMode
   onToolUse?: (tool: string, detail: string) => void
-  approveDiagnostic?: (ask: ApprovalAsk) => Promise<boolean>
+  approveDiagnostic?: (ask: ApprovalAsk) => Promise<ApprovalDecision>
+  /** Разрешения «всегда» для коннекторов claude.ai (только режимы проекта). */
+  connectors?: ConnectorPermissions
   model?: ModelChoice
   effort?: EffortChoice
   onModel?: (model: string) => void
@@ -87,7 +89,8 @@ type ClaudeRuntime = SubscriptionRuntime | (ClaudeDirectories & { mode: 'claude'
 
 const loopback = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 // Внешний таймаут в messages.post.ts всегда на 30 с больше, чтобы первым срабатывал этот.
-const turnTimeoutMs = 300_000
+// Обычный чат теперь тоже ждёт подтверждений веба и коннекторов — как режимы проекта. Было 300_000.
+const turnTimeoutMs = 570_000
 const projectTurnTimeoutMs = 570_000
 // Временно: 2 ч вместо 30 мин под лимит 400 действий. Вернуть: 1_770_000 и 120_000.
 const shellTurnTimeoutMs = 7_170_000
@@ -282,6 +285,7 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
   let turn: ReturnType<typeof query> | undefined
   let visible = ''
   let completeText = ''
+  let needsBreak = false
   let success: AssistantReply | undefined
   function write(text: string) {
     if (!text) return
@@ -292,20 +296,21 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
 
   try {
     turn = query({
-      prompt: request.project || request.attachments?.length
-        ? projectPrompt(messageContent(prompt, request.attachments)) : prompt,
+      // Потоковый ввод нужен всегда: без него SDK не вызывает canUseTool (подтверждения веба и коннекторов).
+      prompt: projectPrompt(messageContent(prompt, request.attachments)),
       options: {
         cwd: runtime.cwd,
         pathToClaudeCodeExecutable: subscription ? runtime.executablePath : undefined,
-        env: request.project ? {
+        // Коннекторы claude.ai работают только при входе по подписке.
+        env: {
           ...createChildEnvironment(runtime),
-          ENABLE_CLAUDEAI_MCP_SERVERS: 'false',
           ENABLE_TOOL_SEARCH: 'false',
-        } : createChildEnvironment(runtime),
+        },
         abortController: controller,
         model: request.model || process.env.WORKSPACE_CLAUDE_MODEL || undefined,
         maxThinkingTokens: request.effort ? thinkingBudget[request.effort] : undefined,
-        maxTurns: isShellMode(request.project) ? 450 : request.project ? 80 : 1,
+        // Обычный чат: несколько шагов для навыков, веба и коннекторов (лимит действий — в project-sdk.ts).
+        maxTurns: isShellMode(request.project) ? 170 : request.project ? 80 : 40,
         includePartialMessages: !request.project,
         persistSession: !subscription,
         resume,
@@ -314,14 +319,7 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
           + agentSection(request.agent),
         settingSources: [],
         skills: [],
-        ...(request.project ? projectSdkOptions(request.project, request, deadline) : {
-          strictMcpConfig: true,
-          mcpServers: {},
-          tools: [],
-          disallowedTools: ['*'],
-          permissionMode: 'dontAsk',
-          permissionPrompts: 'none',
-        }),
+        ...(request.project ? projectSdkOptions(request.project, request, deadline) : chatSdkOptions(request, deadline)),
         verbatimPrompts: true,
       },
     })
@@ -354,7 +352,10 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
       }
       if (!request.project && event.type === 'stream_event' && event.parent_tool_use_id === null) {
         const frame = event.event
+        // Новое сообщение модели после вызова инструмента — отделяем его текст от предыдущего.
+        if (frame.type === 'message_start' && visible.trim()) needsBreak = true
         if (frame.type === 'content_block_delta' && frame.delta.type === 'text_delta') {
+          if (needsBreak && frame.delta.text) { needsBreak = false; write('\n\n') }
           write(frame.delta.text)
         }
       } else if (event.type === 'assistant' && event.parent_tool_use_id === null) {

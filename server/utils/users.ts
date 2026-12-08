@@ -260,6 +260,7 @@ export function deleteUser(id: string, actorId: string): void {
     db.prepare('DELETE FROM chat_groups WHERE user_id = ?').run(id)
     db.prepare('DELETE FROM users WHERE id = ?').run(id)
     db.prepare('DELETE FROM app_settings WHERE key = ?').run(`prefs:${id}`)
+    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`connectors:${id}`)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')

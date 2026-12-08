@@ -11,12 +11,25 @@ const descriptions = {
   disk: 'Проверить свободное место на разделе рабочего пространства',
 }
 export type DiagnosticAction = keyof typeof descriptions
-export type ApprovalAsk = { action: string; title: string; description: string; canTrust?: boolean }
+/**
+ * canTrust — можно «Разрешить всё до конца ответа»; canAlways — можно «Разрешать всегда»
+ * (коннекторы claude.ai, как в десктопном приложении). Решение «всегда» возвращается как 'always',
+ * запоминает его вызывающий код.
+ */
+export type ApprovalAsk = { action: string; title: string; description: string; canTrust?: boolean; canAlways?: boolean }
+export type ApprovalDecision = boolean | 'always'
 type ApprovalRequest = { type: 'approval'; id: string } & ApprovalAsk
 type ApprovalResult = { type: 'approval-result'; id: string; allowed: boolean; trusted?: boolean }
+type Scope = 'once' | 'turn' | 'always'
 // owner — сессия, запустившая ответ (её закрытие отменяет запрос); userId — кто может ответить:
 // любая сессия той же учётки, чтобы подтвердить команду фонового ответа с другого устройства.
-type PendingApproval = { owner: string; userId: string; canTrust: boolean; settle: (allow: boolean, trust: boolean) => void }
+type PendingApproval = {
+  owner: string
+  userId: string
+  canTrust: boolean
+  canAlways: boolean
+  settle: (allow: boolean, scope: Scope) => void
+}
 export type ShellLogEntry = { mode: string; approvedBy: string; command: string }
 
 const pending = new Map<string, PendingApproval>()
@@ -36,18 +49,18 @@ export function createProjectApprover(
   userId: string,
   signal: AbortSignal,
   emit: (frame: ApprovalRequest | ApprovalResult) => void,
-): (ask: ApprovalAsk) => Promise<boolean> {
+): (ask: ApprovalAsk) => Promise<ApprovalDecision> {
   // Запросы выстраиваются в очередь: пользователь видит их по одному, ни один не отклоняется молча.
   let queue: Promise<unknown> = Promise.resolve()
   // «Разрешить всё до конца ответа»: действует только в пределах этого запроса.
   let trusted = false
-  const decide = async ({ action, title, description, canTrust }: ApprovalAsk): Promise<boolean> => {
+  const decide = async ({ action, title, description, canTrust, canAlways }: ApprovalAsk): Promise<ApprovalDecision> => {
     if (signal.aborted || !sessionIsActive(owner)) return false
     if (trusted && canTrust) return true
     {
-      return await new Promise<boolean>((resolve) => {
+      return await new Promise<ApprovalDecision>((resolve) => {
         const id = randomBytes(24).toString('base64url')
-        const abort = () => settle(false, false)
+        const abort = () => settle(false, 'once')
         const timer = setTimeout(abort, approvalWaitMs)
         const sessionPoll = setInterval(() => {
           try {
@@ -56,21 +69,24 @@ export function createProjectApprover(
             abort()
           }
         }, 3000)
-        function settle(allow: boolean, trust: boolean) {
+        function settle(allow: boolean, scope: Scope) {
           if (!pending.delete(id)) return
           clearTimeout(timer)
           clearInterval(sessionPoll)
           signal.removeEventListener('abort', abort)
           let allowed = false
           try { allowed = allow && !signal.aborted && sessionIsActive(owner) } catch { /* Deny on session errors. */ }
-          if (allowed && trust && canTrust) trusted = true
-          resolve(allowed)
+          if (allowed && scope === 'turn' && canTrust) trusted = true
+          resolve(allowed && scope === 'always' && canAlways ? 'always' : allowed)
           if (!signal.aborted) emit({ type: 'approval-result', id, allowed, ...(trusted ? { trusted: true } : {}) })
         }
-        pending.set(id, { owner, userId, canTrust: Boolean(canTrust), settle })
+        pending.set(id, { owner, userId, canTrust: Boolean(canTrust), canAlways: Boolean(canAlways), settle })
         signal.addEventListener('abort', abort, { once: true })
         try {
-          emit({ type: 'approval', id, action, title, description, ...(canTrust ? { canTrust: true } : {}) })
+          emit({
+            type: 'approval', id, action, title, description,
+            ...(canTrust ? { canTrust: true } : {}), ...(canAlways ? { canAlways: true } : {}),
+          })
         } catch {
           abort()
         }
@@ -89,18 +105,21 @@ export function decideProjectApproval(id: string | undefined, userId: string, in
   if (!input || typeof input !== 'object' || keys.length < 1 || keys.length > 2
       || !('allow' in input) || typeof input.allow !== 'boolean'
       || keys.some(key => key !== 'allow' && key !== 'scope')
-      || ('scope' in input && input.scope !== 'turn')) {
+      || ('scope' in input && input.scope !== 'turn' && input.scope !== 'always')) {
     throw createError({ statusCode: 400, message: 'Укажите решение по запросу.' })
   }
   const approval = id && /^[A-Za-z0-9_-]{32}$/.test(id) ? pending.get(id) : undefined
   if (!approval || approval.userId !== userId) {
     throw createError({ statusCode: 404, message: 'Запрос подтверждения уже закрыт или принадлежит другой учётной записи.' })
   }
-  const trust = 'scope' in input && input.scope === 'turn'
-  if (trust && !approval.canTrust) {
+  const scope: Scope = 'scope' in input && (input.scope === 'turn' || input.scope === 'always') ? input.scope : 'once'
+  if (scope === 'turn' && !approval.canTrust) {
     throw createError({ statusCode: 400, message: 'Для этого запроса нельзя разрешить всё сразу.' })
   }
-  approval.settle(input.allow, trust)
+  if (scope === 'always' && !approval.canAlways) {
+    throw createError({ statusCode: 400, message: 'Для этого запроса нельзя разрешить навсегда.' })
+  }
+  approval.settle(input.allow, scope)
 }
 
 const commandLogPath = join(process.env.STATE_DIRECTORY?.split(':')[0] || '/var/lib/claude-workspace', 'commands.log')

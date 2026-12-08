@@ -66,6 +66,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/IoannTzar61/ClaudeWorkspace/
 | `/var/lib/claude-workspace` | база, файлы чатов, вход в Claude, черновик — **обновление их не трогает** |
 | `/etc/claude-workspace` | `app.env` (адрес, режим), `install.env` (репозиторий, адрес) |
 | `/var/lib/claude-workspace-acme` | сертификаты Let's Encrypt |
+| `/opt/claude-workspace/skills` | навыки сервера `<имя>/SKILL.md`, вызываются как `/<имя>`. Не входят в код и сборку, обновление их не трогает |
+
+Встроенный навык `/skill-creator` (`server/skills/builtin.ts`) создаёт новые навыки в этой папке. Он работает в режиме
+«Сервер» и выше, каждую команду записи вы подтверждаете.
 
 ## Безопасность
 
