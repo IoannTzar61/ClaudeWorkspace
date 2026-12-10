@@ -15,7 +15,7 @@ export type Skill = SkillInfo & { body: string; path: string }
 
 /** Команды панели: имена навыков не могут их перекрывать. */
 export const panelCommands = [
-  'help', 'new', 'clear', 'model', 'effort', 'mode', 'usage', 'cost', 'stop', 'skills', 'connectors',
+  'help', 'new', 'clear', 'model', 'effort', 'mode', 'usage', 'cost', 'stop', 'skills', 'connectors', 'folders', 'version',
 ] as const
 
 /** Имена, которые навыки из каталога занять не могут: команды панели и встроенные навыки. */

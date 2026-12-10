@@ -1,9 +1,10 @@
 import { defineEventHandler } from 'h3'
 import { assertSameOrigin } from '../../utils/auth'
-import { checkUpdates, requirePrimary } from '../../utils/instance'
+import { checkUpdates, instanceView, requireUpdater } from '../../utils/instance'
 
 export default defineEventHandler(async (event) => {
-  requirePrimary(event)
+  const { user } = requireUpdater(event)
   assertSameOrigin(event)
-  return { ...(await checkUpdates()), manage: true }
+  await checkUpdates()
+  return instanceView(user)
 })

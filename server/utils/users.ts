@@ -3,6 +3,7 @@ import { Algorithm, hash } from '@node-rs/argon2'
 import { createError } from 'h3'
 import { getDatabase, primaryAdminId } from './database'
 import { removeChatFiles } from './attachments'
+import { resetUserFolders } from './folders'
 
 /** Режимы ввода: 'chat' — обычный чат, остальные — режимы работы с проектом и сервером. */
 export const allModes = ['chat', 'read', 'edit', 'server', 'auto', 'auto-full'] as const
@@ -25,6 +26,11 @@ export type Permissions = {
   usage: boolean
   /** Видеть вкладку «Сервер» (память, диск). */
   server: boolean
+  /**
+   * Проверять и ставить обновления панели (последняя версия из репозитория владельца, через cw-update).
+   * Выдаёт только главная учётка, по умолчанию выключено; у главной учётки есть всегда.
+   */
+  update: boolean
 }
 
 export type Role = 'admin' | 'user'
@@ -53,11 +59,11 @@ type UserRow = {
 }
 
 export const adminPermissions: Permissions = {
-  modes: [...allModes], models: [...allModels], maxEffort: 'high', dailyLimit: 0, usage: true, server: true,
+  modes: [...allModes], models: [...allModels], maxEffort: 'high', dailyLimit: 0, usage: true, server: true, update: false,
 }
 /** Безопасные права по умолчанию для новой учётки: только обычный чат. */
 export const defaultPermissions: Permissions = {
-  modes: ['chat'], models: ['sonnet', 'haiku'], maxEffort: 'medium', dailyLimit: 0, usage: false, server: false,
+  modes: ['chat'], models: ['sonnet', 'haiku'], maxEffort: 'medium', dailyLimit: 0, usage: false, server: false, update: false,
 }
 
 const usernamePattern = /^[a-z0-9][a-z0-9._-]{1,31}$/i
@@ -80,6 +86,7 @@ function normalizePermissions(raw: unknown, base: Permissions = defaultPermissio
     dailyLimit: Number.isFinite(limit) ? Math.min(10_000, Math.max(0, Math.round(limit))) : 0,
     usage: typeof input.usage === 'boolean' ? input.usage : base.usage,
     server: typeof input.server === 'boolean' ? input.server : base.server,
+    update: typeof input.update === 'boolean' ? input.update : base.update,
   }
 }
 
@@ -101,8 +108,10 @@ function publicUser(row: UserRow): User {
   try { stored = JSON.parse(row.permissions) } catch { /* битые права — значения по умолчанию */ }
   const primary = row.id === primaryAdminId()
   const base = row.role === 'admin' ? adminPermissions : normalizePermissions(stored)
+  // Право на обновление хранится отдельно и у администраторов тоже: его выдаёт только главная учётка.
+  const update = primary || normalizePermissions(stored).update
   // Доступ к серверу — только у главной учётки, даже если другой администратор отметил его в правах.
-  const permissions = primary ? base : { ...base, modes: base.modes.filter(mode => !isPrimaryOnlyMode(mode)) }
+  const permissions = primary ? { ...base, update } : { ...base, update, modes: base.modes.filter(mode => !isPrimaryOnlyMode(mode)) }
   return {
     id: row.id,
     username: row.username,
@@ -177,12 +186,14 @@ function requireRole(input: unknown): Role {
   throw createError({ statusCode: 400, message: 'Неизвестная роль.' })
 }
 
-export async function createUser(input: Record<string, unknown>): Promise<User> {
+export async function createUser(input: Record<string, unknown>, actorPrimary = false): Promise<User> {
   const username = requireUsername(input.username)
   const password = requirePassword(input.password)
   const role = input.role === undefined ? 'user' : requireRole(input.role)
   const displayName = requireDisplayName(input.displayName, username)
-  const permissions = normalizePermissions(input.permissions)
+  const requested = normalizePermissions(input.permissions)
+  // «Обновлять панель» выдаёт только главная учётка.
+  const permissions = { ...requested, update: actorPrimary && requested.update }
   const db = getDatabase()
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) {
     throw createError({ statusCode: 409, message: 'Такой логин уже есть.' })
@@ -223,7 +234,10 @@ export async function updateUser(id: string, actorId: string, input: Record<stri
     if (!activeAdmins(id)) throw createError({ statusCode: 400, message: 'Должен остаться хотя бы один администратор.' })
   }
   const displayName = input.displayName === undefined ? current.displayName : requireDisplayName(input.displayName, current.username)
-  const permissions = input.permissions === undefined ? current.permissions : normalizePermissions(input.permissions, current.permissions)
+  const requested = input.permissions === undefined ? current.permissions : normalizePermissions(input.permissions, current.permissions)
+  // «Обновлять панель» меняет только главная учётка: иначе администратор мог бы выдать его сам себе.
+  const actorPrimary = getUser(actorId)?.primary === true
+  const permissions = { ...requested, update: current.primary ? true : actorPrimary ? requested.update : current.permissions.update }
   // Пароль проверяем и хешируем до записи, чтобы при ошибке не сохранить права наполовину.
   const hashValue = input.password !== undefined ? await hashPassword(requirePassword(input.password, 'Новый пароль')) : undefined
   const now = new Date().toISOString()
@@ -256,6 +270,7 @@ export function deleteUser(id: string, actorId: string): void {
   db.exec('BEGIN IMMEDIATE')
   try {
     db.prepare('DELETE FROM auth_sessions WHERE user_id = ?').run(id)
+    resetUserFolders(id)
     db.prepare('DELETE FROM chats WHERE user_id = ?').run(id)
     db.prepare('DELETE FROM chat_groups WHERE user_id = ?').run(id)
     db.prepare('DELETE FROM users WHERE id = ?').run(id)

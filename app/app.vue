@@ -96,6 +96,7 @@ type Permissions = {
   dailyLimit: number
   usage: boolean
   server: boolean
+  update: boolean
 }
 type WorkspaceUser = {
   id: string
@@ -425,6 +426,14 @@ const projectToolLabels: Partial<Record<string, string>> = {
   Diagnostics: 'Диагностика',
   Shell: 'Команда',
   ShareFile: 'Отдача файла',
+  PanelUpdate: 'Обновление панели',
+  RequestFolder: 'Запрос доступа к папке',
+  FolderList: 'Содержимое папки',
+  FolderRead: 'Чтение файла',
+  FolderWrite: 'Запись файла',
+  FolderEdit: 'Правка файла',
+  FolderMove: 'Перенос файла',
+  FolderDelete: 'Удаление',
   Skill: 'Навык',
   Connector: 'Коннектор',
   WebFetch: 'Страница в интернете',
@@ -675,7 +684,7 @@ const settingsTabs = computed(() => ([
   { key: 'access', label: 'Доступ', show: true },
   { key: 'cloud', label: 'Облако', show: Boolean(currentUser.value?.primary) },
   { key: 'look', label: 'Оформление', show: true },
-  { key: 'updates', label: instance.value?.updateAvailable ? 'Обновления •' : 'Обновления', show: Boolean(currentUser.value?.primary) },
+  { key: 'updates', label: instance.value?.updateAvailable ? 'Обновления •' : 'Обновления', show: Boolean(currentUser.value?.primary || instance.value?.update) },
 ] as { key: SettingsTab; label: string; show: boolean }[]).filter(tab => tab.show))
 const settingsTab = ref<SettingsTab>('connection')
 
@@ -684,6 +693,8 @@ type InstanceOperation = { kind: string; state: 'running' | 'ok' | 'error'; mess
 type InstanceStatus = {
   version: string
   manage: boolean
+  /** Учётке можно проверять и ставить обновления (право «Обновлять панель»). */
+  update?: boolean
   revision?: string | null
   origin?: string
   domain?: string | null
@@ -939,7 +950,7 @@ const permissionModels: { value: AccessModel; label: string }[] = [
 ]
 
 function freshPermissions(): Permissions {
-  return { modes: ['chat'], models: ['sonnet', 'haiku'], maxEffort: 'medium', dailyLimit: 0, usage: false, server: false }
+  return { modes: ['chat'], models: ['sonnet', 'haiku'], maxEffort: 'medium', dailyLimit: 0, usage: false, server: false, update: false }
 }
 
 async function refreshUsers() {
@@ -2622,6 +2633,8 @@ const panelCommandList: SlashSuggestion[] = [
   { name: 'stop', hint: 'Остановить текущий ответ' },
   { name: 'skills', hint: 'Список навыков' },
   { name: 'connectors', hint: 'Коннекторы с «Разрешать всегда»; reset — сбросить' },
+  { name: 'folders', hint: 'Доверенные папки этого чата; reset — отозвать доступ' },
+  { name: 'version', hint: 'Версия панели и обновления' },
 ]
 const skillList = ref<SkillInfo[]>([])
 let skillsLoadedAt = 0
@@ -2763,6 +2776,34 @@ async function runSlashCommand(text: string): Promise<boolean> {
         if (!expireSession(caught)) error.value = errorText(caught, 'Не удалось получить настройки коннекторов.')
         return true
       }
+    }
+    case 'folders': {
+      const chatPath = '/api/chats/' + encodeURIComponent(activeId.value) + '/folders'
+      try {
+        if (arg === 'reset') {
+          await request(chatPath, 'DELETE')
+          return done('Доступ ко всем папкам этого чата отозван. Claude снова попросит разрешение, если папка понадобится.')
+        }
+        const { folders, area } = await request<{ folders: string[]; area: string | null }>(chatPath)
+        return done((folders.length
+          ? 'Разрешённые папки этого чата:\n' + folders.join('\n') + '\n\nОтозвать: /folders reset'
+          : 'В этом чате пока нет разрешённых папок.')
+          + '\n\nВ «Обычном чате» Claude просит доступ к папке, и после вашего «Разрешить» может создавать, править и удалять '
+          + 'в ней файлы до конца чата. '
+          + (area ? 'Ваши папки — внутри ' + area + '.' : 'Файлы панели и ядро защищены от изменений.'))
+      } catch (caught) {
+        if (!expireSession(caught)) error.value = errorText(caught, 'Не удалось получить список папок.')
+        return true
+      }
+    }
+    case 'version': {
+      await loadInstance()
+      const info = instance.value
+      if (!info) return fail('Не удалось узнать версию панели.')
+      return done('Версия панели: ' + info.version + (info.revision ? ' (' + info.revision + ')' : '')
+        + (info.update
+          ? (info.latest ? '\nПоследняя в репозитории: ' + info.latest + (info.updateAvailable ? ' — доступно обновление (Настройки → «Обновления» или попросите Claude).' : ' — у вас последняя.') : '\nОбновления ещё не проверялись: Настройки → «Обновления».')
+          : ''))
     }
   }
   return false
@@ -3278,7 +3319,7 @@ onBeforeUnmount(() => {
         </template>
       </nav>
       <button
-        v-if="instance?.manage && (instance.updateAvailable || instance.operation?.state === 'running')"
+        v-if="instance?.update && (instance.updateAvailable || instance.operation?.state === 'running')"
         class="update-badge"
         type="button"
         aria-haspopup="dialog"
@@ -3441,7 +3482,7 @@ onBeforeUnmount(() => {
             <div v-for="approval in activeProjectRun.approvals" :key="approval.id" class="project-approval" role="group" :aria-label="approvalTitle(approval)">
               <strong>{{ approvalTitle(approval) }}</strong>
               <pre v-if="approval.action === 'shell' || approval.action === 'connector'" class="project-approval-command"><code>{{ approval.description }}</code></pre>
-              <p v-else>{{ approval.description }}</p>
+              <p v-else :style="approval.action === 'folder' ? { whiteSpace: 'pre-line' } : undefined">{{ approval.description }}</p>
               <p v-if="approval.error" class="project-approval-error" role="alert">{{ approval.error }}</p>
               <div class="project-approval-actions">
                 <button class="button connection-refresh" type="button" :disabled="approval.busy" @click="respondToApproval(approval, false)">Отклонить</button>
@@ -4107,7 +4148,7 @@ onBeforeUnmount(() => {
         </template>
       </section>
 
-      <section v-if="currentUser?.primary" v-show="settingsTab === 'updates'" id="settings-panel-updates" role="tabpanel" class="system-info" aria-labelledby="updates-title">
+      <section v-if="currentUser?.primary || instance?.update" v-show="settingsTab === 'updates'" id="settings-panel-updates" role="tabpanel" class="system-info" aria-labelledby="updates-title">
         <h3 id="updates-title">Версия и обновления</h3>
         <p v-if="!instance" class="connection-copy" role="status">Проверяем…</p>
         <template v-else>
@@ -4147,6 +4188,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <template v-if="instance.manage">
           <h3>Адрес панели</h3>
           <dl class="system-facts">
             <dt>Сейчас</dt>
@@ -4173,6 +4215,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </form>
+          </template>
 
           <template v-if="instance.operation">
             <h3>Последняя операция</h3>
@@ -4382,6 +4425,10 @@ onBeforeUnmount(() => {
           <strong>{{ currentUser.displayName }}</strong> · логин <code>{{ currentUser.username }}</code>
           · {{ currentUser.role === 'admin' ? 'администратор' : 'пользователь' }}
         </p>
+        <p v-if="instance" class="connection-copy">
+          Версия панели: <strong>{{ instance.version }}</strong><span v-if="instance.revision"> ({{ instance.revision }})</span>
+          <template v-if="instance.update && instance.updateAvailable"> · доступна {{ instance.latest }}</template>
+        </p>
         <form class="access-pass" autocomplete="on" @submit.prevent="changeOwnPassword">
           <input type="text" name="username" autocomplete="username" :value="currentUser?.username ?? ''" hidden readonly>
           <label>Текущий пароль
@@ -4500,6 +4547,14 @@ onBeforeUnmount(() => {
               </label>
               <label class="perm-check"><input v-model="userForm.permissions.usage" type="checkbox"> Видеть лимиты подписки и свой расход</label>
               <label class="perm-check"><input v-model="userForm.permissions.server" type="checkbox"> Видеть вкладку «Сервер» (диск, память)</label>
+            </fieldset>
+            <fieldset v-if="currentUser?.primary && !userForm.primary" class="user-perms">
+              <legend>Обслуживание</legend>
+              <label class="perm-check"><input v-model="userForm.permissions.update" type="checkbox"> Обновлять панель (проверка и установка последней версии из репозитория)</label>
+              <p class="perm-note">
+                Ставится только последняя версия из вашего репозитория через cw-update, с автоматическим откатом.
+                При обновлении панель перезапускается для всех. Право выдаёт только главная учётка.
+              </p>
             </fieldset>
             <label v-if="userForm.id && !userForm.primary && userForm.id !== currentUser?.id" class="perm-check perm-danger">
               <input v-model="userForm.disabled" type="checkbox"> Отключить учётку (вход закрыт, текущий ответ остановится)

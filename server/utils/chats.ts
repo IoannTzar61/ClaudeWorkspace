@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createError } from 'h3'
 import { getDatabase } from './database'
 import { chatAttachments, removeChatFiles, type Attachment } from './attachments'
+import { resetChatFolders } from './folders'
 import { allModes, allModels, effortLevels, type AccessMode, type AccessModel, type EffortLevel } from './users'
 
 interface Chat {
@@ -162,6 +163,7 @@ export function deleteChat(userId: string, id: string | undefined): void {
   const chatId = requireChatId(id)
   const result = getDatabase().prepare('DELETE FROM chats WHERE id = ? AND user_id = ?').run(chatId, userId)
   if (!result.changes) throw createError({ statusCode: 404, message: 'Чат не найден.' })
+  resetChatFolders(chatId)
   removeChatFiles(chatId)
 }
 

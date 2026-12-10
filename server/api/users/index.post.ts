@@ -6,8 +6,8 @@ export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   requireAdmin(event)
   const body = await readWorkspaceJson(event, 8192)
-  requireAdmin(event)
-  const user = await createUser(body && typeof body === 'object' ? body as Record<string, unknown> : {})
+  const { user: actor } = requireAdmin(event)
+  const user = await createUser(body && typeof body === 'object' ? body as Record<string, unknown> : {}, actor.primary)
   setResponseStatus(event, 201)
   return { user }
 })

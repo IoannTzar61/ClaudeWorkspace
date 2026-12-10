@@ -9,7 +9,9 @@ import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { getConnectionSettings } from './connection-settings'
 import type { ModelBlock } from './attachments'
 import type { ApprovalAsk, ApprovalDecision } from './project-approval'
-import { chatSdkOptions, isShellMode, projectSdkOptions, type ConnectorPermissions, type ProjectMode } from './project-sdk'
+import {
+  chatSdkOptions, isShellMode, projectSdkOptions, type ConnectorPermissions, type FolderAccess, type ProjectMode,
+} from './project-sdk'
 import { invalidatePlanLimits, noteRateLimitRejection, usageFromResult, type TurnUsage } from './usage'
 
 export type ConversationLine = { role: 'user' | 'assistant'; content: string }
@@ -37,6 +39,12 @@ type AssistantRequest = {
   approveDiagnostic?: (ask: ApprovalAsk) => Promise<ApprovalDecision>
   /** Разрешения «всегда» для коннекторов claude.ai (только режимы проекта). */
   connectors?: ConnectorPermissions
+  /** «Обычный чат» главной учётки: Shell в защищённом юните и обновление панели (project-sdk.ts). */
+  chatServer?: boolean
+  /** «Обычный чат» учётки с правом «Обновлять панель»: инструмент PanelUpdate. */
+  panelUpdate?: boolean
+  /** «Обычный чат»: доверенные папки этого чата. */
+  folders?: FolderAccess
   model?: ModelChoice
   effort?: EffortChoice
   onModel?: (model: string) => void
@@ -276,7 +284,9 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
   }
 
   const { query } = await import('@anthropic-ai/claude-agent-sdk')
-  const deadline = AbortSignal.any([request.signal, AbortSignal.timeout(isShellMode(request.project) ? shellTurnTimeoutMs : request.project ? projectTurnTimeoutMs : turnTimeoutMs)])
+  // «Обычный чат» главной учётки с Shell живёт по лимитам режимов сервера.
+  const longRun = isShellMode(request.project) || Boolean(request.chatServer)
+  const deadline = AbortSignal.any([request.signal, AbortSignal.timeout(longRun ? shellTurnTimeoutMs : request.project ? projectTurnTimeoutMs : turnTimeoutMs)])
   deadline.throwIfAborted()
   const controller = new AbortController()
   const abort = () => controller.abort(deadline.reason)
@@ -310,7 +320,8 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
         model: request.model || process.env.WORKSPACE_CLAUDE_MODEL || undefined,
         maxThinkingTokens: request.effort ? thinkingBudget[request.effort] : undefined,
         // Обычный чат: несколько шагов для навыков, веба и коннекторов (лимит действий — в project-sdk.ts).
-        maxTurns: isShellMode(request.project) ? 170 : request.project ? 80 : 40,
+        // С доверенными папками в «Обычном чате» работа идёт по файлам — как в режимах проекта.
+        maxTurns: longRun ? 170 : request.project || request.folders ? 110 : 40,
         includePartialMessages: !request.project,
         persistSession: !subscription,
         resume,

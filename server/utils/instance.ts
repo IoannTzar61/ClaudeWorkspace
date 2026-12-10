@@ -95,6 +95,33 @@ export function requirePrimary(event: H3Event) {
   return session
 }
 
+/** Проверку и установку обновлений может делать главная учётка и учётки с правом «Обновлять панель». */
+export function canUpdatePanel(user: { primary: boolean; permissions: { update?: boolean } }) {
+  return user.primary || user.permissions.update === true
+}
+
+export function requireUpdater(event: H3Event) {
+  const session = requireUser(event)
+  if (!canUpdatePanel(session.user)) {
+    throw createError({ statusCode: 403, message: 'Обновлять панель этой учётной записи не разрешено.' })
+  }
+  return session
+}
+
+/**
+ * Что видит учётка в /api/instance. Версию видят все. Обновления — учётки с правом «Обновлять панель».
+ * Адрес панели и смену домена — только главная учётка (manage).
+ */
+export function instanceView(user: { primary: boolean; permissions: { update?: boolean } }) {
+  const version = currentVersion()
+  const revision = readText(join(process.cwd(), 'REVISION')).slice(0, 12) || null
+  if (!canUpdatePanel(user)) return { version, revision, manage: false, update: false }
+  const status = instanceStatus()
+  if (user.primary) return { ...status, manage: true, update: true }
+  const { origin: _origin, domain: _domain, ...rest } = status
+  return { ...rest, manage: false, update: true }
+}
+
 /* ---------- Состояние ---------- */
 
 type Operation = { kind: string; state: 'running' | 'ok' | 'error'; message: string; at: string; log?: string }

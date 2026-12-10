@@ -1,5 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { chmodSync, mkdirSync, readdirSync } from 'node:fs'
 import { appendFile, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -144,18 +145,69 @@ type ShellOutcome = { code: number | string; stdout: string; stderr: string; abo
  * убивается вся группа (bash и все его потомки), а не только bash.
  * Фоновые задачи через systemd-run живут в своих юнитах и не затрагиваются.
  */
-function spawnShell(command: string, signal: AbortSignal): Promise<ShellOutcome> {
+const shellPath = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+const panelRoot = '/opt/claude-workspace'
+export const skillsWritableDir = panelRoot + '/skills'
+
+/**
+ * Защита от случайной порчи для Shell в «Обычном чате» (главная учётка): команда идёт в отдельном
+ * юните systemd, где файлы панели, её данные, юниты и ядро (/boot, модули, /proc/sys) только для чтения.
+ * Это защита от ошибок, а не от злого умысла: root внутри может создать новый юнит через systemd-run.
+ */
+function sandboxPaths(): string[] {
+  let units: string[] = []
+  try {
+    units = readdirSync('/etc/systemd/system').filter(name => name.startsWith('claude-workspace'))
+      .map(name => '-/etc/systemd/system/' + name)
+  } catch { /* без юнитов */ }
+  return [panelRoot, '/etc/claude-workspace', '/var/lib/claude-workspace', '/boot', '-/usr/lib/modules', ...units]
+}
+
+function sandboxArgs(unit: string, command: string): string[] {
+  // Папка навыков должна существовать до запуска: внутри юнита /opt/claude-workspace только для чтения.
+  // UMask панели 0077, поэтому права задаём явно.
+  try {
+    mkdirSync(skillsWritableDir, { mode: 0o755 })
+    chmodSync(skillsWritableDir, 0o755)
+  } catch { /* уже есть */ }
+  return [
+    '--pipe', '--wait', '--quiet', '--collect', '--service-type=exec', '--unit=' + unit,
+    '-p', 'RuntimeMaxSec=' + Math.ceil(shellTimeoutMs / 1000 + 5),
+    '-p', 'ProtectKernelModules=yes', '-p', 'ProtectKernelTunables=yes',
+    '-p', 'ReadOnlyPaths=' + sandboxPaths().join(' '),
+    '-p', 'ReadWritePaths=-' + skillsWritableDir,
+    '-p', 'WorkingDirectory=/',
+    '-E', 'PATH=' + shellPath, '-E', 'LANG=C.UTF-8', '-E', 'HOME=/root', '-E', 'TERM=dumb',
+    '-E', 'DEBIAN_FRONTEND=noninteractive',
+    '--', '/bin/bash', '-c', command,
+  ]
+}
+
+/** Пакеты ядра в изолированном юните не поставить (/boot и модули только для чтения), dpkg останется недонастроенным. */
+const kernelPackagePattern = /\b(dist-upgrade|full-upgrade)\b|\blinux-(image|headers|modules|generic|virtual|kvm|aws|azure|gcp|oem|lowlatency)|\b(grub-install|update-grub|update-initramfs|modprobe|insmod|rmmod|kexec|sysctl\s+-w)\b/
+
+export function sandboxRefusal(command: string): string | undefined {
+  if (kernelPackagePattern.test(command)) {
+    return 'В «Обычном чате» ядро защищено: обновление ядра, загрузчика, модулей и параметров ядра (dist-upgrade, '
+      + 'full-upgrade, пакеты linux-*, grub, initramfs, modprobe, sysctl -w) здесь недоступно. Для обычного обновления '
+      + 'пакетов используй apt-get upgrade (оно не ставит новые ядра). Ядро обновляют в режиме «Сервер» (/mode server).'
+  }
+  return undefined
+}
+
+function spawnShell(command: string, signal: AbortSignal, sandbox = false): Promise<ShellOutcome> {
   return new Promise((resolve) => {
     const limit = 4 * 1024 * 1024
     let stdout = ''
     let stderr = ''
     let reason: 'timeout' | 'aborted' | '' = ''
     let child: ChildProcess
+    const unit = sandbox ? 'cw-chat-shell-' + randomBytes(6).toString('hex') : ''
     try {
-      child = spawn('/bin/bash', ['-c', command], {
+      child = spawn(sandbox ? '/usr/bin/systemd-run' : '/bin/bash', sandbox ? sandboxArgs(unit, command) : ['-c', command], {
         cwd: '/',
         env: {
-          PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+          PATH: shellPath,
           LANG: 'C.UTF-8',
           HOME: process.env.HOME || '/tmp',
           TERM: 'dumb',
@@ -174,6 +226,8 @@ function spawnShell(command: string, signal: AbortSignal): Promise<ShellOutcome>
     const stop = (why: 'timeout' | 'aborted') => {
       if (reason) return
       reason = why
+      // Команда живёт в своём юните: убить клиент systemd-run мало, останавливаем сам юнит.
+      if (unit) execFile('/usr/bin/systemctl', ['stop', '--no-block', unit + '.service'], () => { /* юнит уже завершился */ })
       killGroup('SIGTERM')
       setTimeout(() => killGroup('SIGKILL'), 3000).unref()
     }
@@ -206,12 +260,12 @@ function spawnShell(command: string, signal: AbortSignal): Promise<ShellOutcome>
   })
 }
 
-export async function runShellCommand(command: string, signal: AbortSignal, log?: ShellLogEntry): Promise<string> {
+export async function runShellCommand(command: string, signal: AbortSignal, log?: ShellLogEntry, sandbox = false): Promise<string> {
   signal.throwIfAborted()
   const started = Date.now()
   // Запись до запуска: след останется, даже если панель упадёт во время команды.
   if (log) await logShellCommand(log, 'запущена', 0)
-  const { code, stdout, stderr, aborted } = await spawnShell(command, signal)
+  const { code, stdout, stderr, aborted } = await spawnShell(command, signal, sandbox)
   if (log) await logShellCommand(log, code, Math.round((Date.now() - started) / 100) / 10)
   signal.throwIfAborted()
   if (aborted) throw new Error('aborted')

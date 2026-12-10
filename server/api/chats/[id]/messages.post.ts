@@ -22,6 +22,8 @@ import { enforcePermissions, releaseAnswer, reserveAnswer } from '../../../utils
 import { agentForChat } from '../../../utils/agents'
 import { parseSlashCommand, skillPrompt } from '../../../utils/skills'
 import { allowConnectorAlways, connectorAlwaysAllowed } from '../../../utils/connectors'
+import { canUpdatePanel } from '../../../utils/instance'
+import { addChatFolder, listChatFolders } from '../../../utils/folders'
 
 /** Чаты, где идёт ответ; значение — принадлежит ли чат главной учётке. */
 const activeChats = new Map<string, boolean>()
@@ -30,8 +32,8 @@ const encoder = new TextEncoder()
 // Внутренние таймауты в assistant.ts: 570 с (чат и проект) / 7170 с. Внешний на 30 с больше,
 // чтобы ответ завершался внутренним таймаутом и успевал сохранить частичный текст.
 // Временно 2 ч для Сервер/AUTO (был лимит 400 действий, сейчас 150). Вернуть: 1_800_000.
-function outerTimeout(project: ProjectMode | undefined) {
-  return isShellMode(project) ? 7_200_000 : 600_000
+function outerTimeout(serverAccess: boolean) {
+  return serverAccess ? 7_200_000 : 600_000
 }
 
 function isTimeout(failure: unknown) {
@@ -88,10 +90,12 @@ export default defineEventHandler(async (event) => {
   if (activeChats.size >= 3 || (!user.primary && [...activeChats.values()].filter(primary => !primary).length >= 2)) {
     throw createError({ statusCode: 429, message: 'Сейчас идёт слишком много ответов. Дождитесь завершения одного из них.' })
   }
+  // «Обычный чат» главной учётки: Shell от root в защищённом юните (файлы панели и ядро только для чтения).
+  const chatServer = !project && user.primary
   // Монопольный доступ к серверу: команды от root выполняет только один чат за раз.
-  const serverAccess = isShellMode(project)
+  const serverAccess = isShellMode(project) || chatServer
   if (serverAccess) {
-    const holder = acquireServerLock(chat.id, user.id, String(project))
+    const holder = acquireServerLock(chat.id, user.id, String(project ?? 'chat'))
     if (holder) {
       const own = holder.userId === user.id
       let title = ''
@@ -128,7 +132,7 @@ export default defineEventHandler(async (event) => {
       history = recentChatContext(chat.id)
     }
     if (uploads.length) {
-      const prepared = attachmentsForModel(uploads, isShellMode(project))
+      const prepared = attachmentsForModel(uploads, serverAccess)
       modelBlocks = prepared.blocks
       modelPrompt = (modelPrompt || 'Посмотри приложенные файлы.') + '\n\n' + prepared.note
     }
@@ -160,7 +164,7 @@ export default defineEventHandler(async (event) => {
   const timeout = setTimeout(() => {
     timedOut = true
     abort.abort()
-  }, outerTimeout(project))
+  }, outerTimeout(serverAccess))
 
   async function answer() {
     try {
@@ -188,6 +192,14 @@ export default defineEventHandler(async (event) => {
         model,
         effort,
         agent: agentForChat(user.id, chat.agent_id),
+        chatServer,
+        // «Обычный чат»: обновление панели по праву учётки и доверенные папки этого чата.
+        panelUpdate: !project && canUpdatePanel(user),
+        folders: project ? undefined : {
+          owner: { primary: user.primary, username: user.username },
+          list: () => listChatFolders(chat.id),
+          add: (folder) => { addChatFolder(chat.id, folder) },
+        },
         onModel: name => send({ type: 'meta', model: name }),
         onUsage: (usage) => {
           try { recordUsage(user.id, chat.id, String(project ?? 'chat'), usage) } catch { /* статистика не должна ломать ответ */ }
