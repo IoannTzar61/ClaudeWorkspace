@@ -3,6 +3,8 @@
 #   cw-publish                       ветка draft/ДАТА — проверить и слить на GitHub, затем выпустить релиз
 #   cw-publish --main -m "текст"     сразу в main
 #   cw-publish --main --tag v0.3.0   в main и выпустить версию (панели увидят обновление)
+#   --from draft/v0.9.4              сначала влить ветку со скриптами (deploy/, install.sh), только fast-forward
+#   --no-check                       без тестов, проверки типов и пробной сборки (не рекомендуется)
 # Код панели берётся из черновика, install.sh и deploy/ — из рабочей копии репозитория.
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/cw-common.sh"
@@ -10,12 +12,14 @@ cw_need_root
 REPO_DIR=${CW_REPO_DIR:-/root/cw-repo}
 KEY=${CW_DEPLOY_KEY:-/root/.ssh/cw_github_deploy}
 DRAFT="$CW_DATA/project-draft"
-branch="draft/$(date +%Y%m%d-%H%M)"; msg="Правки из черновика $(date +%d.%m.%Y)"; tag=""
+branch="draft/$(date +%Y%m%d-%H%M)"; msg="Правки из черновика $(date +%d.%m.%Y)"; tag=""; from=""; check=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --main) branch=main ;;
     --tag) tag=$2; shift ;;
     -m) msg=$2; shift ;;
+    --from) from=$2; shift ;;
+    --no-check) check=0 ;;
     *) cw_die "неизвестный параметр $1" ;;
   esac
   shift
@@ -29,6 +33,9 @@ git fetch -q origin
 git checkout -q main 2>/dev/null || true
 git pull -q --ff-only origin main 2>/dev/null || true
 [ "$branch" = main ] || git checkout -q -B "$branch"
+if [ -n "$from" ]; then
+  git merge -q --ff-only "$from" || cw_die "ветку $from нельзя влить без слияния (main ушёл вперёд) — сделайте rebase."
+fi
 
 rsync -a --delete \
   --exclude=.git --exclude=node_modules --exclude=.nuxt --exclude=.output --exclude=.workspace-data \
@@ -41,6 +48,17 @@ if [ -n "$tag" ]; then
   done
 fi
 
+# Проверки до коммита: во временной копии, чтобы не трогать рабочую копию и черновик.
+if [ "$check" = 1 ] && grep -q '"test"' "$REPO_DIR/package.json"; then
+  work=$(mktemp -d /tmp/cw-publish-check.XXXXXX)
+  trap 'rm -rf "$work"' EXIT
+  rsync -a --exclude=.git --exclude=node_modules --exclude=.nuxt --exclude=.output "$REPO_DIR/" "$work/"
+  echo "Проверки: npm ci, тесты, типы, сборка…"
+  (cd "$work" && npm ci --no-audit --no-fund --loglevel=error && npm test \
+    && { ! grep -q '"typecheck"' package.json || npm run typecheck; } && npm run build >/dev/null) \
+    || cw_die "проверки не прошли — выкладка остановлена (обойти: --no-check)."
+  echo "Проверки пройдены."
+fi
 "$CW_ROOT/bin/cw-secret-scan" "$REPO_DIR" || cw_die "найдены похожие на секреты строки — выкладка остановлена."
 git add -A
 if git diff --cached --quiet; then echo "Изменений нет."; else git commit -q -m "$msg"; fi
