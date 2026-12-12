@@ -14,6 +14,13 @@ RUN set -eu; f=/etc/neko/supervisord/chromium.conf; \
     grep -q -- '--user-data-dir=/home/neko/cw-profile' "$f"; \
     install -d -o neko -g neko /home/neko/cw-profile
 COPY policies.json /etc/chromium/policies/managed/policies.json
+# Мост CDP для панели (v0.9.4): unix-сокет в /run/cw-cdp (папка с сервера, 0700 root), порт 9222 не публикуется.
+COPY cw-cdp-bridge.py /usr/local/bin/cw-cdp-bridge.py
+RUN set -eu; chmod 755 /usr/local/bin/cw-cdp-bridge.py; install -d -m 700 /run/cw-cdp; \
+    printf '%s\n' '[program:cw-cdp-bridge]' 'command=/usr/bin/python3 /usr/local/bin/cw-cdp-bridge.py' \
+      'autorestart=true' 'priority=900' 'user=root' 'stdout_logfile=/var/log/neko/cw-cdp-bridge.log' \
+      'stdout_logfile_maxbytes=1MB' 'stdout_logfile_backups=1' 'redirect_stderr=true' \
+      > /etc/neko/supervisord/cw-cdp-bridge.conf
 # Neko обслуживает всё под /browser (NEKO_SERVER_PATH_PREFIX), поэтому штатная проверка /health давала 404 и «unhealthy».
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=4 \
   CMD wget -q -O /dev/null "http://127.0.0.1:${NEKO_SERVER_BIND##*:}/browser/health" || exit 1

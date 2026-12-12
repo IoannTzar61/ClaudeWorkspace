@@ -19,12 +19,10 @@
   "PasswordManagerEnabled": false,
   "BrowserLabsEnabled": false,
   "CommandLineFlagSecurityWarningsEnabled": false,
-  "RestoreOnStartup": 4,
-  "RestoreOnStartupURLs": ["https://safrnd.ru/", "https://claude.ai/"],
-  "HomepageLocation": "https://safrnd.ru/",
-  "HomepageIsNewTabPage": false,
   "ShowHomeButton": true,
-  "URLAllowlist": ["file:///home/neko/Downloads"],
+  "URLAllowlist": [
+    "file:///home/neko/Downloads"
+  ],
   "URLBlocklist": [
     "file://*",
     "chrome://policy",
@@ -40,6 +38,11 @@
     "ddkjiahejlhfcafbddmgiahcphecmpfh;https://clients2.google.com/service/update2/crx",
     "mnjggcdmjocbbbhaepdhchncahnbgone;https://clients2.google.com/service/update2/crx"
   ],
-  "ExtensionInstallAllowlist": ["ddkjiahejlhfcafbddmgiahcphecmpfh", "mnjggcdmjocbbbhaepdhchncahnbgone"],
-  "ExtensionInstallBlocklist": ["*"]
+  "ExtensionInstallAllowlist": [
+    "ddkjiahejlhfcafbddmgiahcphecmpfh",
+    "mnjggcdmjocbbbhaepdhchncahnbgone"
+  ],
+  "ExtensionInstallBlocklist": [
+    "*"
+  ]
 }
