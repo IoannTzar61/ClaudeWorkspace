@@ -7,6 +7,9 @@
 #   cw-admin update [vX.Y.Z]     поставить последнюю (или указанную) версию
 #   cw-admin domain chat.site.ru перевести панель на домен;  cw-admin domain --ip  — обратно на IP
 #   cw-admin logs                последние записи журнала панели
+#   cw-admin bans                заблокированные fail2ban адреса SSH
+#   cw-admin unban IP            снять бан с адреса
+#   cw-admin trust IP            никогда не банить адрес (добавить в доверенные)
 set -euo pipefail
 . "$(dirname "$(readlink -f "$0")")/cw-common.sh"
 cw_need_root
@@ -37,10 +40,24 @@ reset_password() {
 
 status() {
   echo "Адрес:     https://${CW_HOST:-?}/"
-  "$CW_ROOT/bin/cw-update" --status 2>/dev/null | tail -1
-  for s in claude-workspace claude-workspace-nginx claude-workspace-update-check.timer claude-workspace-acme-renew.timer; do
+  "$CW_ROOT/bin/cw-update" --status 2>/dev/null | tail -2
+  for s in claude-workspace claude-workspace-nginx claude-workspace-update-check.timer claude-workspace-acme-renew.timer fail2ban; do
     printf '%-40s %s\n' "$s" "$(systemctl is-active "$s" 2>/dev/null || true)"
   done
+}
+
+valid_ip() { [[ "${1:-}" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] || cw_die "укажите IP-адрес, например 203.0.113.5"; }
+need_f2b() { command -v fail2ban-client >/dev/null || cw_die "fail2ban не установлен: cw-update --fail2ban"; }
+
+trust_ip() {
+  valid_ip "$1"
+  install -d -m 755 "$CW_ETC"
+  if ! awk -v ip="$1" '$1==ip{f=1} END{exit !f}' "$CW_ETC/trusted-ips" 2>/dev/null; then
+    printf '%s # добавлен %s\n' "$1" "$(date +%F)" >>"$CW_ETC/trusted-ips"
+  fi
+  "$CW_ROOT/bin/cw-update" --fail2ban >/dev/null || cw_die "не удалось применить настройку fail2ban."
+  fail2ban-client set sshd unbanip "$1" >/dev/null 2>&1 || true
+  echo "$1 — в доверенных, fail2ban его не заблокирует."
 }
 
 case "${1:-}" in
@@ -54,6 +71,9 @@ case "${1:-}" in
     [ -n "$tag" ] || cw_die "на GitHub нет версий."
     "$CW_ROOT/bin/cw-update" --apply "$tag" ;;
   domain) shift; "$CW_ROOT/bin/cw-domain" "$@" ;;
+  bans) need_f2b; fail2ban-client status sshd ;;
+  unban) valid_ip "${2:-}"; need_f2b; fail2ban-client set sshd unbanip "$2" ;;
+  trust) trust_ip "${2:-}" ;;
   logs) journalctl -u claude-workspace -n 80 --no-pager ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

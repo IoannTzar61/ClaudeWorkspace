@@ -5,22 +5,28 @@
 #   cw-browser stop [--json]   остановить (профиль с логинами сохраняется)
 #   cw-browser status [--json] состояние
 #   cw-browser viewer-password пароль зрителя Neko (для панели)
-#   cw-browser cdp             адрес отладки Chromium для агента (только 127.0.0.1)
-# Docker работает в host-сети: контейнер выходит в интернет ровно с IP сервера, NAT и iptables не нужны.
+#   cw-browser diag            мини-диагностика (JSON) для окна браузера
+#   cw-browser reset-profile [--json] очистить профиль (входы на сайты), прошлый -> profile.prev
+#   cw-browser firewall        заново применить сетевые ограничения (после перезапуска Docker)
+# Контейнер в отдельной сети cw-browser-net: к самому серверу открыты только 80/443, частные сети закрыты.
 set -Eeuo pipefail
 umask 077
 . "$(dirname "$(readlink -f "$0")")/cw-common.sh"
 cw_need_root
 
 NAME=cw-browser
-IMAGE=cw-browser:0.9.3
+IMAGE=cw-browser:0.9.4
 STATE="$CW_DATA/browser"
 PROFILE="$STATE/profile"
 ENVFILE="$STATE/neko.env"
 SRC="$CW_ROOT/deploy/browser"
 WEB_PORT=8080      # только 127.0.0.1, наружу выходит через Nginx /browser/
 MEDIA_PORT=8081    # WebRTC (UDP) и запасной TCP; открыт наружу
-CDP_PORT=9222      # только 127.0.0.1
+NET=cw-browser-net
+SUBNET=172.31.250.0/24
+CHAIN=CW-BROWSER
+DNS1=1.1.1.1; DNS2=8.8.8.8
+# CDP (9222) слушает 127.0.0.1 внутри контейнера и не публикуется: с сервера его не видно.
 json=0; [ "${2:-}" = "--json" ] && json=1
 
 emit() { # state message [startedAt]
@@ -35,6 +41,40 @@ have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1
 have_image() { have_docker && docker image inspect "$IMAGE" >/dev/null 2>&1; }
 is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" = true ]; }
 rand() { head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
+
+ensure_net() {
+  docker network inspect "$NET" >/dev/null 2>&1 && return 0
+  docker network create --driver bridge --subnet "$SUBNET" \
+    -o com.docker.network.bridge.name=cw-br0 "$NET" >/dev/null
+}
+
+# Ограничения сети. Пишет итог в $STATE/firewall.status: "ok" или текст ошибки.
+do_firewall() {
+  local ports="80,443" extra err
+  extra=$(tr -cs '0-9,' ',' <"$STATE/allow-host-ports" 2>/dev/null | sed 's/^,*//;s/,*$//' || true)
+  [ -n "$extra" ] && ports="$ports,$extra"
+  install -d -m 700 "$STATE"
+  if err=$( {
+      iptables -N "$CHAIN-IN" 2>/dev/null || true; iptables -F "$CHAIN-IN" || exit 1
+      iptables -A "$CHAIN-IN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN || exit 1
+      iptables -A "$CHAIN-IN" -p tcp -m multiport --dports "$ports" -j RETURN || exit 1
+      iptables -A "$CHAIN-IN" -j DROP || exit 1
+      iptables -C INPUT -s "$SUBNET" -j "$CHAIN-IN" 2>/dev/null || iptables -I INPUT 1 -s "$SUBNET" -j "$CHAIN-IN" || exit 1
+      iptables -N "$CHAIN-FWD" 2>/dev/null || true; iptables -F "$CHAIN-FWD" || exit 1
+      iptables -A "$CHAIN-FWD" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN || exit 1
+      local d; for d in 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16; do
+        iptables -A "$CHAIN-FWD" -d "$d" -j DROP || exit 1
+      done
+      iptables -N DOCKER-USER 2>/dev/null || true
+      iptables -C DOCKER-USER -s "$SUBNET" -j "$CHAIN-FWD" 2>/dev/null || iptables -I DOCKER-USER 1 -s "$SUBNET" -j "$CHAIN-FWD" || exit 1
+    } 2>&1 >/dev/null ); then
+    echo ok >"$STATE/firewall.status"; return 0
+  fi
+  printf 'Сетевые ограничения не применены: %s\n' "$(printf '%s' "$err" | tail -n 1)" >"$STATE/firewall.status"
+  return 1
+}
+
+fw_warning() { local s; s=$(cat "$STATE/firewall.status" 2>/dev/null || echo "Сетевые ограничения ещё не применялись."); [ "$s" = ok ] || printf '%s' "$s"; }
 
 do_setup() {
   cw_lock
@@ -56,9 +96,16 @@ do_setup() {
   fi
   # Медиа-порт Neko: открываем только если ufw уже включён у владельца.
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    ufw allow "$MEDIA_PORT/udp" >/dev/null; ufw allow "$MEDIA_PORT/tcp" >/dev/null
-    echo "ufw: открыл $MEDIA_PORT/tcp и $MEDIA_PORT/udp для видео из браузера."
+    if ufw allow "$MEDIA_PORT/udp" >/dev/null && ufw allow "$MEDIA_PORT/tcp" >/dev/null; then
+      echo "ufw: открыл $MEDIA_PORT/tcp и $MEDIA_PORT/udp для видео из браузера."
+    else
+      echo "ВНИМАНИЕ: ufw не открыл порт $MEDIA_PORT, видео из браузера может не идти (ufw allow $MEDIA_PORT)." >&2
+    fi
   fi
+  # Старые сборки образа больше не нужны: оставляем только текущую.
+  docker images --format '{{.Repository}}:{{.Tag}}' cw-browser | grep -vx "$IMAGE" | xargs -r docker rmi >/dev/null 2>&1 || true
+  ensure_net || cw_die "не удалось создать сеть Docker $NET."
+  do_firewall || echo "ВНИМАНИЕ: $(fw_warning)" >&2
   echo "OK: браузер установлен."
 }
 
@@ -69,11 +116,18 @@ do_start() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   local ip=${CW_IP:-}
   [ -n "$ip" ] || ip=$(cw_public_ip) || cw_die "не удалось узнать публичный IP для WebRTC."
+  ensure_net || { emit error "Не удалось создать сеть Docker $NET: docker network ls"; exit 1; }
+  do_firewall || true   # браузер всё равно запускаем, предупреждение покажет status
   docker run -d --name "$NAME" --restart no \
-    --network host --shm-size=2g --memory=3g --cpus=4 --pids-limit=1024 \
+    --network "$NET" --dns "$DNS1" --dns "$DNS2" \
+    -p "127.0.0.1:$WEB_PORT:$WEB_PORT" -p "$MEDIA_PORT:$MEDIA_PORT/udp" -p "$MEDIA_PORT:$MEDIA_PORT/tcp" \
+    --security-opt no-new-privileges --shm-size=2g --memory=3g --cpus=4 --pids-limit=1024 \
     --log-opt max-size=10m --log-opt max-file=2 \
     --env-file "$ENVFILE" \
-    -e NEKO_SERVER_BIND="127.0.0.1:$WEB_PORT" \
+    -e NEKO_SERVER_BIND=":$WEB_PORT" \
+    -e NEKO_SESSION_COOKIE_ENABLED=true \
+    -e NEKO_SESSION_COOKIE_SECURE=true \
+    -e NEKO_SESSION_COOKIE_PATH=/browser/ \
     -e NEKO_SERVER_PATH_PREFIX=/browser \
     -e NEKO_SERVER_PROXY=true \
     -e NEKO_WEBRTC_UDPMUX="$MEDIA_PORT" \
@@ -89,7 +143,7 @@ do_start() {
     sleep 1
   done
   if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$WEB_PORT/browser/"; then
-    emit running "" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"
+    emit running "$(fw_warning)" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"
   else
     emit error "Контейнер не ответил за 40 секунд: docker logs $NAME"
     exit 1
@@ -101,20 +155,56 @@ do_stop() {
   emit stopped ""
 }
 
+
+# Мини-диагностика для окна браузера: JSON-массив проверок {id, ok, text}.
+do_diag() {
+  local out="" ok text
+  add() { out="$out${out:+,}{\"id\":\"$1\",\"ok\":$2,\"text\":\"$(cw_json_escape "$3")\"}"; }
+  if command -v docker >/dev/null 2>&1; then add docker true "Docker установлен."; else add docker false "Docker не установлен: он поставится при первом запуске браузера."; fi
+  if have_docker; then add daemon true "Служба Docker работает."; else add daemon false "Служба Docker не отвечает: systemctl status docker."; fi
+  if have_image; then add image true "Образ $IMAGE собран."; else add image false "Образ $IMAGE ещё не собран: он соберётся при запуске (1–3 минуты)."; fi
+  if have_docker && docker network inspect "$NET" >/dev/null 2>&1; then add network true "Отдельная сеть $NET есть."; else add network false "Сети $NET нет: она создастся при запуске."; fi
+  text=$(fw_warning); if [ -z "$text" ]; then add firewall true "Сетевые ограничения применены."; else add firewall false "$text"; fi
+  if have_docker && is_running; then add container true "Контейнер запущен."; else add container false "Контейнер не запущен."; fi
+  if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:$WEB_PORT/browser/health" 2>/dev/null; then add neko true "Neko отвечает на 127.0.0.1:$WEB_PORT."; else add neko false "Neko не отвечает на 127.0.0.1:$WEB_PORT."; fi
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    if ufw status 2>/dev/null | grep -q "^$MEDIA_PORT/udp"; then add media true "ufw: порт $MEDIA_PORT/udp открыт."; else add media false "ufw включён, но порт $MEDIA_PORT/udp закрыт: видео может не идти (ufw allow $MEDIA_PORT/udp)."; fi
+  else
+    add media true "ufw выключен: порт $MEDIA_PORT не блокируется на сервере (проверьте фаервол хостинга)."
+  fi
+  printf '[%s]\n' "$out"
+}
+
+# Сбросить профиль (входы на сайты). Прошлый профиль остаётся в profile.prev до следующего сброса.
+do_reset_profile() {
+  cw_lock
+  if have_docker; then docker stop -t 10 "$NAME" >/dev/null 2>&1 || true; docker rm -f "$NAME" >/dev/null 2>&1 || true; fi
+  install -d -m 700 "$STATE"
+  rm -rf "$STATE/profile.prev"
+  [ -d "$PROFILE" ] && mv "$PROFILE" "$STATE/profile.prev"
+  install -d -m 700 -o 1000 -g 1000 "$PROFILE"
+  emit stopped "Профиль очищен. Прошлый сохранён в $STATE/profile.prev до следующего сброса."
+}
 do_status() {
   if ! have_image; then emit not-installed "Браузер ещё не подготовлен: будет установлен при первом запуске."; return; fi
-  if is_running; then emit running "" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"; else emit stopped ""; fi
+  if is_running; then emit running "$(fw_warning)" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"; else emit stopped ""; fi
 }
 
 case "${1:-}" in
   setup) do_setup ;;
   setup-bg) # для cw-update: дождаться конца обслуживания (его блокировки), затем поставить
     for _ in $(seq 1 360); do flock -n /run/claude-workspace-maintenance.lock true && break; sleep 5; done
-    do_setup ;;
+    do_setup
+    # Запущенный браузер на старом образе (или в сети хоста) перезапускаем на новом; профиль сохраняется.
+    if is_running && [ "$(docker inspect -f '{{.Config.Image}}' "$NAME")" != "$IMAGE" ]; then
+      echo "Перезапускаю браузер на образе $IMAGE…"; do_stop >/dev/null; do_start >/dev/null || echo "ВНИМАНИЕ: браузер не запустился, нажмите 🌐 в панели." >&2
+    fi ;;
   start) do_start ;;
   stop) do_stop ;;
+  diag) do_diag ;;
+  reset-profile) do_reset_profile ;;
   status) do_status ;;
   viewer-password) sed -n 's/^NEKO_MEMBER_MULTIUSER_USER_PASSWORD=//p' "$ENVFILE" ;;
-  cdp) is_running && echo "http://127.0.0.1:$CDP_PORT" || cw_die "браузер не запущен (cw-browser start)." ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  firewall) ensure_net && do_firewall && echo "OK: сетевые ограничения применены." || cw_die "$(fw_warning)" ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

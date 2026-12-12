@@ -1,7 +1,7 @@
 # Neko + Chromium с портом отладки для агента (CDP, только 127.0.0.1) и отдельным профилем.
 # Политики Neko заменяются нашими: те же правила плюс разрешённая отладка, всплывающие окна и блокировка localhost.
-ARG NEKO_TAG=3
-FROM ghcr.io/m1k1o/neko/chromium:${NEKO_TAG}
+ARG NEKO_IMAGE=ghcr.io/m1k1o/neko/chromium:3@sha256:270face8b8111e639744fb7bcdbbf0deed227900bb89d58b2f8adfc12af8c41e
+FROM ${NEKO_IMAGE}
 USER root
 # Если в новой версии Neko строка запуска изменится, сборка упадёт здесь, а не в рабочем браузере.
 RUN set -eu; f=/etc/neko/supervisord/chromium.conf; \

@@ -2,6 +2,8 @@
 # Обновления панели с GitHub. Ставятся только по команде главной учётки admin.
 #   cw-update --check          узнать последнюю версию (тег vX.Y.Z), записать для панели
 #   cw-update --apply vX.Y.Z   скачать, собрать и поставить версию (с откатом при ошибке)
+#   cw-update --post-install   повторить шаги установки этой версии (службы, fail2ban, браузер, nginx)
+#   cw-update --fail2ban       повторить только настройку fail2ban
 #   cw-update --status         показать текущую и последнюю версии
 set -Eeuo pipefail
 umask 022
@@ -103,7 +105,12 @@ mode_apply() {
   # Новая версия работает. Дальше — обслуживающие файлы; их сбой не откатывает панель.
   trap - ERR
   set +e
-  install_support "$APP"
+  # Шаги установки выполняет скрипт НОВОЙ версии: в старом их может не быть.
+  if grep -q -- '--post-install)' "$APP/deploy/bin/cw-update" 2>/dev/null; then
+    CW_LOCKED=1 bash "$APP/deploy/bin/cw-update" --post-install "$APP"
+  else
+    install_support "$APP"
+  fi
   # Снимок исходников для черновика. Черновик обновляем, только если в нём нет своих правок.
   if [ -d "$DRAFT" ] && ! diff -rq "$BASE" "$DRAFT" >/dev/null 2>&1; then
     note=" Черновик Claude отличается от прежней версии — его не трогал."
@@ -120,8 +127,18 @@ mode_apply() {
   echo "OK: $tag"
 }
 
+
+# ---- Шаги установки. Общие для install.sh и обновления; каждый можно повторить. ----
+STEPS=""
+run_step() { # имя функция [аргументы]: сбой шага не мешает остальным
+  local name=$1 rc; shift
+  echo "== шаг: $name"
+  ( set -Eeuo pipefail; "$@" ); rc=$?
+  if [ "$rc" -eq 0 ]; then STEPS+="\"$name\":\"ok\","; else STEPS+="\"$name\":\"error\","; echo "Шаг «$name» не удался (код $rc)." >&2; fi
+}
+
 # Скрипты, шаблоны и службы из установленной версии.
-install_support() { # app_dir
+step_files() { # app_dir
   local src=$1 f
   [ -d "$src/deploy/bin" ] || return 0
   mkdir -p "$CW_ROOT/bin"
@@ -135,29 +152,123 @@ install_support() { # app_dir
   systemctl daemon-reload
   systemctl enable --now claude-workspace-update-check.timer >/dev/null 2>&1
   ln -sf "$CW_ROOT/bin/cw-admin" /usr/local/sbin/cw-admin
-  # Браузер сервера (0.9.3): Docker и образ ставятся в фоне, когда обновление закончится и снимет блокировку.
-  # Сбой не мешает панели: при первом нажатии «Браузер» установка повторится.
-  if [ -x "$CW_ROOT/bin/cw-browser" ]; then
-    mkdir -p "$CW_LOGS"
-    systemd-run --quiet --no-block --collect --unit="cw-browser-setup-$(date +%s)" \
-        "$CW_ROOT/bin/cw-browser" setup-bg >/dev/null 2>&1 \
-      || { setsid nohup "$CW_ROOT/bin/cw-browser" setup-bg >>"$CW_LOGS/browser-setup.log" 2>&1 </dev/null & } \
-      || true
+}
+
+# Службы прежних версий: отключить и убрать в backups/legacy-units (не удаляем).
+step_legacy() {
+  local u dir="$CW_ROOT/backups/legacy-units" moved=0
+  for u in claude-workspace-renew.timer claude-workspace-renew.service claude-workspace-public.service; do
+    [ -e "/etc/systemd/system/$u" ] || continue
+    mkdir -p "$dir"
+    systemctl disable --now "$u" >/dev/null 2>&1 || true
+    mv -f "/etc/systemd/system/$u" "$dir/"
+    [ -d "/etc/systemd/system/$u.d" ] && { rm -rf "$dir/$u.d"; mv "/etc/systemd/system/$u.d" "$dir/"; }
+    echo "Отключена устаревшая служба $u (копия в $dir)."; moved=1
+  done
+  [ "$moved" -eq 0 ] || { systemctl daemon-reload; systemctl reset-failed 'claude-workspace-renew*' 'claude-workspace-public*' 2>/dev/null || true; }
+}
+
+# fail2ban для SSH: 5 неверных входов за 10 мин -> бан 1 ч, повторные растут до суток.
+# Вход по паролю не трогаем. Отказ: файл $CW_ETC/fail2ban-disabled. Доверенные IP: $CW_ETC/trusted-ips.
+step_fail2ban() {
+  local jail=/etc/fail2ban/jail.d/claude-workspace.local ignore="127.0.0.1/8 ::1" ip
+  if [ -e "$CW_ETC/fail2ban-disabled" ]; then echo "fail2ban отключён владельцем ($CW_ETC/fail2ban-disabled)."; return 0; fi
+  if ! command -v fail2ban-client >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends fail2ban python3-systemd \
+      || { apt-get -o DPkg::Lock::Timeout=180 update -qq && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends fail2ban python3-systemd; }
   fi
-  if ! cmp -s "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"; then
-    cp -a "$CW_NGINX/proxy.conf" "$CW_NGINX/proxy.conf.prev"
-    cp "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"
-    if ! systemctl restart claude-workspace-nginx || ! systemctl is-active --quiet claude-workspace-nginx; then
-      mv -f "$CW_NGINX/proxy.conf.prev" "$CW_NGINX/proxy.conf"
-      systemctl restart claude-workspace-nginx || true
-    fi
+  if [ -r "$CW_ETC/trusted-ips" ]; then
+    while read -r ip _; do
+      [[ "$ip" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] && ignore+=" $ip"
+    done < "$CW_ETC/trusted-ips"
+  fi
+  mkdir -p /etc/fail2ban/jail.d
+  [ -f "$jail" ] && cp -a "$jail" "$jail.prev"
+  cat >"$jail" <<JAIL
+# Claude Workspace: создаётся cw-update. Свои правки — в отдельном файле jail.d.
+[DEFAULT]
+ignoreip = $ignore
+
+[sshd]
+enabled = true
+backend = systemd
+maxretry = 5
+findtime = 10m
+bantime = 1h
+bantime.increment = true
+bantime.maxtime = 1d
+JAIL
+  chmod 644 "$jail"
+  if ! fail2ban-client -t >/dev/null 2>&1; then
+    echo "Настройка fail2ban не прошла проверку — возвращаю прежнюю." >&2
+    if [ -f "$jail.prev" ]; then mv -f "$jail.prev" "$jail"; else rm -f "$jail"; fi
+    return 1
+  fi
+  rm -f "$jail.prev"
+  systemctl enable fail2ban >/dev/null 2>&1
+  systemctl restart fail2ban
+  sleep 2
+  fail2ban-client status sshd >/dev/null
+  echo "fail2ban: защита SSH включена (5 попыток / 10 мин, бан от 1 ч до суток)."
+}
+
+# Браузер сервера: Docker и образ ставятся в фоне, когда обслуживание закончится и снимет блокировку.
+step_browser() {
+  [ -x "$CW_ROOT/bin/cw-browser" ] || return 0
+  mkdir -p "$CW_LOGS"
+  systemd-run --quiet --no-block --collect --unit="cw-browser-setup-$(date +%s)" \
+      "$CW_ROOT/bin/cw-browser" setup-bg >/dev/null 2>&1 \
+    || { setsid nohup "$CW_ROOT/bin/cw-browser" setup-bg >>"$CW_LOGS/browser-setup.log" 2>&1 </dev/null & }
+}
+
+step_nginx() { # app_dir
+  local src=$1
+  [ -f "$src/deploy/nginx/proxy.conf" ] || return 0
+  cmp -s "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf" && return 0
+  cp -a "$CW_NGINX/proxy.conf" "$CW_NGINX/proxy.conf.prev"
+  cp "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"
+  if ! systemctl restart claude-workspace-nginx || ! systemctl is-active --quiet claude-workspace-nginx; then
+    mv -f "$CW_NGINX/proxy.conf.prev" "$CW_NGINX/proxy.conf"
+    systemctl restart claude-workspace-nginx || true
+    return 1
   fi
 }
+
+write_support() {
+  local tmp
+  tmp=$(mktemp "$CW_DATA/.support.XXXXXX")
+  printf '{"version":"%s","at":"%s","steps":{%s}}\n' "$(cw_json_escape "$(current_version)")" \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${STEPS%,}" >"$tmp"
+  chmod 644 "$tmp"; mv -f "$tmp" "$CW_DATA/support.json"
+}
+
+# Все шаги установки этой версии. Всегда код 0: итог по шагам — в support.json.
+post_install() { # app_dir
+  local src=${1:-$APP}
+  if [ -z "${CW_LOCKED:-}" ]; then # запуск панелью: дождаться конца идущего обновления
+    exec 9>"/run/claude-workspace-maintenance.lock"
+    flock -w 900 9 || cw_die "идёт другая операция обслуживания дольше 15 минут."
+  fi
+  set +e
+  run_step files step_files "$src"
+  run_step legacy step_legacy
+  run_step fail2ban step_fail2ban
+  run_step nginx step_nginx "$src"
+  run_step browser step_browser
+  [ -d "$CW_DATA" ] && write_support
+  echo "Шаги установки: ${STEPS%,}"
+  return 0
+}
+
+# Совместимость: прежнее имя (так вызывают install.sh и старые cw-update).
+install_support() { CW_LOCKED=1 post_install "$@"; }
 
 case "${1:-}" in
   --check) mode_check ;;
   --apply) mode_apply "${2:?укажите версию, например v0.2.0}" ;;
-  --install-support) install_support "${2:-$APP}" ;;
-  --status) cat "$CW_DATA/update.json" 2>/dev/null || echo "Проверок ещё не было."; echo; echo "Установлена: $(current_version)" ;;
-  *) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  --post-install|--install-support) post_install "${2:-$APP}" ;;
+  --fail2ban) set +e; run_step fail2ban step_fail2ban; echo "${STEPS%,}"; [[ "$STEPS" == *ok* ]] ;;
+  --status) cat "$CW_DATA/update.json" 2>/dev/null || echo "Проверок ещё не было."; echo; echo "Установлена: $(current_version)"
+            echo "Шаги установки: $(cat "$CW_DATA/support.json" 2>/dev/null || echo 'ещё не выполнялись')" ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac

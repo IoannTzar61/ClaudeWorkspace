@@ -184,6 +184,12 @@ WORKSPACE_DB_PATH=$DATA/workspace.sqlite
 WORKSPACE_AGENT_DIR=$DATA/agent
 CONF
 chmod 600 "$ETC/install.env" "$ETC/app.env"
+# IP, с которого идёт установка, fail2ban не заблокирует (список: $ETC/trusted-ips, правка: cw-admin trust).
+installer_ip=${SSH_CLIENT:-$(who -m 2>/dev/null | sed -n 's/.*(\(.*\)).*/\1/p')}
+installer_ip=${installer_ip%% *}
+if [[ "$installer_ip" =~ ^[0-9A-Fa-f:.]+$ ]] && ! awk -v ip="$installer_ip" '$1==ip{f=1} END{exit !f}' "$ETC/trusted-ips" 2>/dev/null; then
+  printf '%s # установка %s\n' "$installer_ip" "$(date +%F)" >>"$ETC/trusted-ips"
+fi
 umask 022
 
 U=/etc/systemd/system
