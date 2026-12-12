@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Браузер на сервере (Neko + Chromium в Docker). Исходящий трафик идёт с IP сервера.
+#   cw-browser setup           поставить Docker и собрать образ (один раз, безопасно повторять)
+#   cw-browser start [--json]  запустить контейнер, если не запущен
+#   cw-browser stop [--json]   остановить (профиль с логинами сохраняется)
+#   cw-browser status [--json] состояние
+#   cw-browser viewer-password пароль зрителя Neko (для панели)
+#   cw-browser cdp             адрес отладки Chromium для агента (только 127.0.0.1)
+# Docker работает в host-сети: контейнер выходит в интернет ровно с IP сервера, NAT и iptables не нужны.
+set -Eeuo pipefail
+umask 077
+. "$(dirname "$(readlink -f "$0")")/cw-common.sh"
+cw_need_root
+
+NAME=cw-browser
+IMAGE=cw-browser:0.9.3
+STATE="$CW_DATA/browser"
+PROFILE="$STATE/profile"
+ENVFILE="$STATE/neko.env"
+SRC="$CW_ROOT/deploy/browser"
+WEB_PORT=8080      # только 127.0.0.1, наружу выходит через Nginx /browser/
+MEDIA_PORT=8081    # WebRTC (UDP) и запасной TCP; открыт наружу
+CDP_PORT=9222      # только 127.0.0.1
+json=0; [ "${2:-}" = "--json" ] && json=1
+
+emit() { # state message [startedAt]
+  if [ "$json" -eq 1 ]; then
+    printf '{"state":"%s","message":"%s","startedAt":"%s"}\n' "$1" "$(cw_json_escape "$2")" "${3:-}"
+  else
+    printf '%s%s\n' "$1" "${2:+: $2}"
+  fi
+}
+
+have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
+have_image() { have_docker && docker image inspect "$IMAGE" >/dev/null 2>&1; }
+is_running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" = true ]; }
+rand() { head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
+
+do_setup() {
+  cw_lock
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "Ставлю Docker (пакет docker.io из репозитория системы)…"
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -o DPkg::Lock::Timeout=600 update -qq
+    apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends docker.io >/dev/null
+  fi
+  systemctl enable --now docker >/dev/null 2>&1 || true
+  have_docker || cw_die "Docker не запустился: journalctl -u docker -n 50"
+  [ -f "$SRC/Dockerfile" ] || cw_die "нет $SRC/Dockerfile (повреждена установка панели)."
+  echo "Собираю образ браузера (скачивание Neko, 1–3 минуты)…"
+  docker build -q -t "$IMAGE" "$SRC" >/dev/null
+  install -d -m 700 "$STATE"
+  install -d -m 700 -o 1000 -g 1000 "$PROFILE"
+  if [ ! -s "$ENVFILE" ]; then
+    { echo "NEKO_MEMBER_MULTIUSER_ADMIN_PASSWORD=$(rand)"; echo "NEKO_MEMBER_MULTIUSER_USER_PASSWORD=$(rand)"; } >"$ENVFILE"
+  fi
+  # Медиа-порт Neko: открываем только если ufw уже включён у владельца.
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    ufw allow "$MEDIA_PORT/udp" >/dev/null; ufw allow "$MEDIA_PORT/tcp" >/dev/null
+    echo "ufw: открыл $MEDIA_PORT/tcp и $MEDIA_PORT/udp для видео из браузера."
+  fi
+  echo "OK: браузер установлен."
+}
+
+do_start() {
+  cw_lock
+  if ! have_image; then do_setup >&2; fi
+  if is_running; then emit running "" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"; return; fi
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  local ip=${CW_IP:-}
+  [ -n "$ip" ] || ip=$(cw_public_ip) || cw_die "не удалось узнать публичный IP для WebRTC."
+  docker run -d --name "$NAME" --restart no \
+    --network host --shm-size=2g --memory=3g --cpus=4 --pids-limit=1024 \
+    --log-opt max-size=10m --log-opt max-file=2 \
+    --env-file "$ENVFILE" \
+    -e NEKO_SERVER_BIND="127.0.0.1:$WEB_PORT" \
+    -e NEKO_SERVER_PATH_PREFIX=/browser \
+    -e NEKO_SERVER_PROXY=true \
+    -e NEKO_WEBRTC_UDPMUX="$MEDIA_PORT" \
+    -e NEKO_WEBRTC_TCPMUX="$MEDIA_PORT" \
+    -e NEKO_WEBRTC_NAT1TO1="$ip" \
+    -e NEKO_SESSION_IMPLICIT_HOSTING=true \
+    -e NEKO_DESKTOP_SCREEN=1920x1080@30 \
+    -v "$PROFILE:/home/neko/cw-profile" \
+    "$IMAGE" >/dev/null
+  local i
+  for i in $(seq 1 40); do
+    curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$WEB_PORT/browser/" 2>/dev/null && break
+    sleep 1
+  done
+  if curl -fsS -o /dev/null --max-time 2 "http://127.0.0.1:$WEB_PORT/browser/"; then
+    emit running "" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"
+  else
+    emit error "Контейнер не ответил за 40 секунд: docker logs $NAME"
+    exit 1
+  fi
+}
+
+do_stop() {
+  if have_docker; then docker stop -t 10 "$NAME" >/dev/null 2>&1 || true; docker rm -f "$NAME" >/dev/null 2>&1 || true; fi
+  emit stopped ""
+}
+
+do_status() {
+  if ! have_image; then emit not-installed "Браузер ещё не подготовлен: будет установлен при первом запуске."; return; fi
+  if is_running; then emit running "" "$(docker inspect -f '{{.State.StartedAt}}' "$NAME")"; else emit stopped ""; fi
+}
+
+case "${1:-}" in
+  setup) do_setup ;;
+  setup-bg) # для cw-update: дождаться конца обслуживания (его блокировки), затем поставить
+    for _ in $(seq 1 360); do flock -n /run/claude-workspace-maintenance.lock true && break; sleep 5; done
+    do_setup ;;
+  start) do_start ;;
+  stop) do_stop ;;
+  status) do_status ;;
+  viewer-password) sed -n 's/^NEKO_MEMBER_MULTIUSER_USER_PASSWORD=//p' "$ENVFILE" ;;
+  cdp) is_running && echo "http://127.0.0.1:$CDP_PORT" || cw_die "браузер не запущен (cw-browser start)." ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

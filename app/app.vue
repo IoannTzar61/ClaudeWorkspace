@@ -3019,6 +3019,93 @@ onBeforeUnmount(() => {
   if (copyTimer) clearTimeout(copyTimer)
   if (instanceTimer) clearTimeout(instanceTimer)
 })
+
+/* ---------- Браузер сервера (0.9.3) ---------- */
+type BrowserInfo = { state: 'unavailable' | 'not-installed' | 'stopped' | 'running' | 'error'; message: string; startedAt: string | null; path: string }
+const browserAllowed = computed(() => Boolean(currentUser.value?.primary))
+const browserDialog = ref<HTMLDialogElement | null>(null)
+const browserUrl = ref('')
+const browserBusy = ref(false)
+const browserError = ref('')
+const browserInfo = ref<BrowserInfo | null>(null)
+// Размер окна: «window» — большое окно с ручкой изменения размера, «max» — на всё окно вкладки.
+// Отдельно — настоящий полноэкранный режим (Fullscreen API) для обёртки окна.
+type BrowserSize = 'window' | 'max'
+const browserShell = ref<HTMLElement | null>(null)
+const browserSize = ref<BrowserSize>('window')
+const browserFullscreen = ref(false)
+
+function setBrowserSize(size: BrowserSize) {
+  browserSize.value = size
+  try { localStorage.setItem('cw-browser-size', size) } catch { /* приватный режим: просто не запоминаем */ }
+}
+
+function toggleBrowserSize() {
+  setBrowserSize(browserSize.value === 'max' ? 'window' : 'max')
+}
+
+async function toggleBrowserFullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else await browserShell.value?.requestFullscreen()
+  } catch {
+    browserError.value = 'Браузер не разрешил полноэкранный режим. Используйте «Развернуть».'
+  }
+}
+
+function onBrowserFullscreenChange() {
+  browserFullscreen.value = Boolean(document.fullscreenElement && document.fullscreenElement === browserShell.value)
+}
+
+function openBrowserTab() {
+  if (browserUrl.value) window.open(browserUrl.value, '_blank', 'noopener')
+}
+
+onMounted(() => {
+  try {
+    if (localStorage.getItem('cw-browser-size') === 'max') browserSize.value = 'max'
+  } catch { /* нет доступа к localStorage */ }
+  document.addEventListener('fullscreenchange', onBrowserFullscreenChange)
+})
+onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onBrowserFullscreenChange))
+
+async function openBrowserWindow() {
+  browserError.value = ''
+  browserUrl.value = ''
+  browserDialog.value?.showModal()
+  browserBusy.value = true
+  try {
+    const result = await request<{ status: BrowserInfo; url: string | null }>('/api/browser/session', 'POST', {})
+    browserInfo.value = result.status
+    browserUrl.value = result.url || ''
+  } catch (caught) {
+    if (!expireSession(caught)) browserError.value = errorText(caught, 'Не удалось открыть браузер сервера.')
+  } finally {
+    browserBusy.value = false
+  }
+}
+
+function closeBrowserWindow() {
+  // Окно только скрывается: браузер продолжает работать для агента. Остановка — отдельной кнопкой.
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+  browserUrl.value = ''
+  browserDialog.value?.close()
+}
+
+async function stopBrowserWindow() {
+  browserBusy.value = true
+  browserError.value = ''
+  try {
+    browserInfo.value = await request<BrowserInfo>('/api/browser/stop', 'POST', {})
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
+    browserUrl.value = ''
+    browserDialog.value?.close()
+  } catch (caught) {
+    if (!expireSession(caught)) browserError.value = errorText(caught, 'Не удалось остановить браузер.')
+  } finally {
+    browserBusy.value = false
+  }
+}
 </script>
 
 <template>
@@ -3328,14 +3415,35 @@ onBeforeUnmount(() => {
         <span aria-hidden="true">⬆</span>
         {{ instance.operation?.state === 'running' ? 'Идёт обновление…' : 'Доступна версия ' + instance.latest }}
       </button>
-      <button class="settings-link" type="button" aria-haspopup="dialog" @click="openConnectionSettings">
-        <span aria-hidden="true">⚙</span>
-        Настройки
-      </button>
       <footer class="sidebar-footer">
         <span class="account-mark" aria-hidden="true">{{ (currentUser?.displayName || 'W').slice(0, 1).toUpperCase() }}</span>
         <span class="account-label" :title="currentUser ? currentUser.username : ''">{{ currentUser?.displayName || 'Рабочий сеанс' }}</span>
-        <button class="logout" type="button" @click="signOut">Выйти</button>
+        <div class="sidebar-tools" role="toolbar" aria-label="Инструменты панели">
+          <button
+            v-if="browserAllowed"
+            class="sidebar-tool"
+            type="button"
+            aria-haspopup="dialog"
+            aria-label="Браузер сервера"
+            data-tip="Браузер сервера · тот же IP, что у Claude"
+            @click="openBrowserWindow"
+          ><span aria-hidden="true">🌐</span></button>
+          <button
+            class="sidebar-tool"
+            type="button"
+            aria-haspopup="dialog"
+            aria-label="Настройки"
+            data-tip="Настройки"
+            @click="openConnectionSettings"
+          ><span aria-hidden="true">⚙</span></button>
+          <button
+            class="sidebar-tool"
+            type="button"
+            aria-label="Выйти"
+            data-tip="Выйти из панели"
+            @click="signOut"
+          ><span aria-hidden="true">⏻</span></button>
+        </div>
       </footer>
       <MadeBy class="sidebar-made-by" />
     </aside>
@@ -3834,6 +3942,69 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </dialog>
+
+    <dialog
+      ref="browserDialog"
+      class="connection-dialog browser-dialog"
+      :class="{ 'browser-dialog-max': browserSize === 'max' }"
+      aria-labelledby="browser-dialog-title"
+      @cancel.prevent="closeBrowserWindow"
+    >
+      <div ref="browserShell" class="browser-shell">
+        <header class="browser-bar">
+          <h2 id="browser-dialog-title" class="browser-title"><span aria-hidden="true">🌐</span> Браузер сервера</h2>
+          <span class="browser-note" title="Трафик идёт с IP сервера. «Скрыть» не останавливает браузер: агент продолжает работать.">IP сервера · «Скрыть» не останавливает</span>
+          <div class="browser-tools">
+            <button
+              class="browser-tool"
+              type="button"
+              :aria-pressed="browserSize === 'max'"
+              :title="browserSize === 'max' ? 'Вернуть обычный размер окна' : 'Развернуть на всю вкладку'"
+              @click="toggleBrowserSize"
+            ><span aria-hidden="true">{{ browserSize === 'max' ? '⤡' : '⤢' }}</span><span class="browser-tool-label">{{ browserSize === 'max' ? 'Свернуть' : 'Развернуть' }}</span></button>
+            <button
+              class="browser-tool"
+              type="button"
+              :aria-pressed="browserFullscreen"
+              :title="browserFullscreen ? 'Выйти из полноэкранного режима (Esc)' : 'Во весь экран монитора'"
+              @click="toggleBrowserFullscreen"
+            ><span aria-hidden="true">⛶</span><span class="browser-tool-label">{{ browserFullscreen ? 'Выйти из полного экрана' : 'Весь экран' }}</span></button>
+            <button
+              class="browser-tool"
+              type="button"
+              :disabled="!browserUrl"
+              title="Открыть в отдельной вкладке"
+              @click="openBrowserTab"
+            ><span aria-hidden="true">↗</span><span class="browser-tool-label">Вкладка</span></button>
+            <button
+              class="browser-tool browser-tool-danger"
+              type="button"
+              :disabled="browserBusy"
+              title="Остановить браузер на сервере (вкладки закроются, логины сохранятся)"
+              @click="stopBrowserWindow"
+            ><span aria-hidden="true">■</span><span class="browser-tool-label">Остановить</span></button>
+            <button
+              class="browser-tool browser-tool-close"
+              type="button"
+              aria-label="Скрыть окно"
+              title="Скрыть окно (браузер продолжит работать)"
+              @click="closeBrowserWindow"
+            ><span aria-hidden="true">×</span></button>
+          </div>
+        </header>
+        <p v-if="browserBusy && !browserUrl" class="browser-status">Запускаем браузер…</p>
+        <p v-if="browserError" class="connection-error browser-status" role="alert">{{ browserError }}</p>
+        <iframe
+          v-if="browserUrl"
+          class="browser-frame"
+          :src="browserUrl"
+          title="Браузер на сервере"
+          allow="clipboard-read; clipboard-write; autoplay; fullscreen"
+          referrerpolicy="no-referrer"
+        ></iframe>
+      </div>
+    </dialog>
+
 
     <dialog
       ref="connectionDialog"
@@ -4836,5 +5007,65 @@ onBeforeUnmount(() => {
   .settings-dialog .connection-header { padding: 12px 14px 8px; }
   .settings-tabs { padding: 0 8px; }
   .settings-dialog .connection-form, .settings-dialog .system-info { padding: 14px; }
+}
+
+/* ---------- Левое меню: компактные кнопки внизу с подсказками ---------- */
+.sidebar-tools { display: flex; flex: none; gap: 4px; }
+.sidebar-tool {
+  position: relative; display: grid; place-items: center; width: 32px; height: 32px; padding: 0;
+  border: 1px solid var(--sb-line); border-radius: 8px; background: transparent;
+  color: var(--sidebar-ink); font-size: .98rem; line-height: 1;
+}
+.sidebar-tool:hover, .sidebar-tool:focus-visible { border-color: var(--sidebar-muted); background: var(--sb-hover); }
+.sidebar-tool::after {
+  content: attr(data-tip); position: absolute; z-index: 8; right: 0; bottom: calc(100% + 8px);
+  padding: 5px 8px; border: 1px solid var(--sb-line); border-radius: 6px; background: var(--sb-menu);
+  color: var(--sidebar-ink); box-shadow: 0 6px 18px #0000004d; font-size: .76rem; white-space: nowrap;
+  opacity: 0; pointer-events: none; transform: translateY(3px); transition: opacity .12s ease .2s, transform .12s ease .2s;
+}
+.sidebar-tool:hover::after, .sidebar-tool:focus-visible::after { opacity: 1; transform: none; }
+.account-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (pointer: coarse) { .sidebar-tool { width: 40px; height: 40px; } }
+
+/* ---------- Окно браузера сервера ---------- */
+/* Составной селектор нужен, чтобы перебить ширину .connection-dialog (520px). */
+.connection-dialog.browser-dialog {
+  width: min(1440px, calc(100vw - 32px)); height: min(920px, calc(100dvh - 32px));
+  min-width: min(520px, 100vw); min-height: 360px; max-width: 100vw; max-height: 100dvh;
+  padding: 0; overflow: hidden; resize: both;
+}
+.connection-dialog.browser-dialog-max {
+  width: 100vw; height: 100dvh; margin: 0; border: 0; border-radius: 0; resize: none;
+}
+.browser-shell { display: flex; flex-direction: column; width: 100%; height: 100%; min-height: 0; background: var(--panel); }
+.browser-shell:fullscreen { width: 100vw; height: 100vh; }
+.browser-bar {
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  padding: 8px 10px 8px 14px; border-bottom: 1px solid var(--line); background: var(--soft-2);
+}
+.browser-title { margin: 0; font-size: 1rem; font-weight: 650; white-space: nowrap; }
+.browser-note { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); font-size: .78rem; text-overflow: ellipsis; white-space: nowrap; }
+.browser-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+.browser-tool {
+  display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 11px;
+  border: 1px solid var(--line-strong); border-radius: 8px; background: var(--panel);
+  color: var(--ink); font: inherit; font-size: .85rem; font-weight: 600;
+}
+.browser-tool [aria-hidden] { font-size: 1.05rem; line-height: 1; }
+.browser-tool:hover:not(:disabled) { border-color: var(--focus); background: var(--soft); }
+.browser-tool[aria-pressed="true"] { border-color: var(--focus); background: var(--soft); box-shadow: inset 0 0 0 1px var(--focus); }
+.browser-tool:disabled { opacity: .5; }
+.browser-tool-danger { color: var(--danger-ink); }
+.browser-tool-danger:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-bg); }
+.browser-tool-close { width: 34px; padding: 0; justify-content: center; font-size: 1.2rem; }
+.browser-status { margin: 12px 14px 0; color: var(--muted); }
+.browser-shell .browser-frame { flex: 1; width: 100%; height: auto; min-height: 0; border: 0; border-radius: 0; background: #000; }
+@media (max-width: 900px) {
+  .browser-tool-label { display: none; }
+  .browser-tool { width: 34px; padding: 0; justify-content: center; }
+  .browser-note { display: none; }
+}
+@media (max-width: 730px) {
+  .connection-dialog.browser-dialog { width: 100vw; height: 100dvh; margin: 0; border: 0; border-radius: 0; resize: none; }
 }
 </style>

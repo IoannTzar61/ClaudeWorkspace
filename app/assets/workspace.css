@@ -152,6 +152,7 @@ body { background: var(--surface); }
 
 /* Облачные диски */
 .cloud-dialog { width: min(680px, calc(100vw - 24px)); }
+/* Окно браузера сервера — стили в scoped-блоке app.vue (иначе их перебивает .connection-dialog). */
 .cloud-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .cloud-toolbar .chip-select { width: auto; max-width: 200px; }
 .cloud-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; color: var(--muted); font-size: .85rem; }
@@ -386,7 +387,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
 
 .new-chat:hover:not(:disabled), .send-button:hover:not(:disabled) { background: var(--accent-hover); }
 .new-chat span { font-size: 1.35rem; line-height: 1; font-weight: 500; }
-.chat-list { flex: 1; min-height: 0; overflow: auto; padding: 25px 2px 8px; }
+.chat-list { flex: 1; min-height: 0; overflow: auto; padding: 14px 2px 8px; }
 .chat-list .section-label { margin: 0 10px 10px; color: var(--sidebar-muted); }
 .chat-list ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; list-style: none; margin: 0; padding: 0; }
 
@@ -618,7 +619,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, [tabindex]:fo
   background: transparent; color: var(--sidebar-muted); font-size: 1.05rem; line-height: 1;
 }
 .sidebar-hide:hover { border-color: var(--sb-line); color: var(--sidebar-ink); background: var(--sb-hover); }
-.new-chat-row { display: flex; gap: 6px; margin-top: 37px; }
+.new-chat-row { display: flex; gap: 6px; margin-top: 22px; }
 .new-chat-row .new-chat { flex: 1; min-width: 0; margin-top: 0; }
 .new-group {
   flex: none; width: 46px; border: 1px solid var(--sb-line); border-radius: 8px;

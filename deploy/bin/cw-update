@@ -135,6 +135,15 @@ install_support() { # app_dir
   systemctl daemon-reload
   systemctl enable --now claude-workspace-update-check.timer >/dev/null 2>&1
   ln -sf "$CW_ROOT/bin/cw-admin" /usr/local/sbin/cw-admin
+  # Браузер сервера (0.9.3): Docker и образ ставятся в фоне, когда обновление закончится и снимет блокировку.
+  # Сбой не мешает панели: при первом нажатии «Браузер» установка повторится.
+  if [ -x "$CW_ROOT/bin/cw-browser" ]; then
+    mkdir -p "$CW_LOGS"
+    systemd-run --quiet --no-block --collect --unit="cw-browser-setup-$(date +%s)" \
+        "$CW_ROOT/bin/cw-browser" setup-bg >/dev/null 2>&1 \
+      || { setsid nohup "$CW_ROOT/bin/cw-browser" setup-bg >>"$CW_LOGS/browser-setup.log" 2>&1 </dev/null & } \
+      || true
+  fi
   if ! cmp -s "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"; then
     cp -a "$CW_NGINX/proxy.conf" "$CW_NGINX/proxy.conf.prev"
     cp "$src/deploy/nginx/proxy.conf" "$CW_NGINX/proxy.conf"

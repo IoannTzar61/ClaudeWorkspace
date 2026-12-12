@@ -1,0 +1,19 @@
+# Neko + Chromium с портом отладки для агента (CDP, только 127.0.0.1) и отдельным профилем.
+# Политики Neko заменяются нашими: те же правила плюс разрешённая отладка, всплывающие окна и блокировка localhost.
+ARG NEKO_TAG=3
+FROM ghcr.io/m1k1o/neko/chromium:${NEKO_TAG}
+USER root
+# Если в новой версии Neko строка запуска изменится, сборка упадёт здесь, а не в рабочем браузере.
+RUN set -eu; f=/etc/neko/supervisord/chromium.conf; \
+    test -f "$f"; \
+    grep -q -- '--no-sandbox' "$f"; \
+    grep -q -- '--user-data-dir=/home/neko/.config/chromium' "$f"; \
+    sed -i -e 's#--no-sandbox#--no-sandbox --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222#' \
+           -e 's#--user-data-dir=/home/neko/.config/chromium#--user-data-dir=/home/neko/cw-profile#' "$f"; \
+    grep -q -- '--remote-debugging-port=9222' "$f"; \
+    grep -q -- '--user-data-dir=/home/neko/cw-profile' "$f"; \
+    install -d -o neko -g neko /home/neko/cw-profile
+COPY policies.json /etc/chromium/policies/managed/policies.json
+# Neko обслуживает всё под /browser (NEKO_SERVER_PATH_PREFIX), поэтому штатная проверка /health давала 404 и «unhealthy».
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=4 \
+  CMD wget -q -O /dev/null "http://127.0.0.1:${NEKO_SERVER_BIND##*:}/browser/health" || exit 1
