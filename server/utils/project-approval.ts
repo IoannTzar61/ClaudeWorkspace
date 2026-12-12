@@ -183,17 +183,6 @@ function sandboxArgs(unit: string, command: string): string[] {
   ]
 }
 
-/** Пакеты ядра в изолированном юните не поставить (/boot и модули только для чтения), dpkg останется недонастроенным. */
-const kernelPackagePattern = /\b(dist-upgrade|full-upgrade)\b|\blinux-(image|headers|modules|generic|virtual|kvm|aws|azure|gcp|oem|lowlatency)|\b(grub-install|update-grub|update-initramfs|modprobe|insmod|rmmod|kexec|sysctl\s+-w)\b/
-
-export function sandboxRefusal(command: string): string | undefined {
-  if (kernelPackagePattern.test(command)) {
-    return 'В «Обычном чате» ядро защищено: обновление ядра, загрузчика, модулей и параметров ядра (dist-upgrade, '
-      + 'full-upgrade, пакеты linux-*, grub, initramfs, modprobe, sysctl -w) здесь недоступно. Для обычного обновления '
-      + 'пакетов используй apt-get upgrade (оно не ставит новые ядра). Ядро обновляют в режиме «Сервер» (/mode server).'
-  }
-  return undefined
-}
 
 function spawnShell(command: string, signal: AbortSignal, sandbox = false): Promise<ShellOutcome> {
   return new Promise((resolve) => {

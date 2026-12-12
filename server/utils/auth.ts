@@ -35,7 +35,7 @@ let failuresUntil = 0
 
 export type SessionUser = { tokenHash: string; user: User }
 
-function expectedOrigin(event: H3Event) {
+export function expectedOrigin(event: H3Event) {
   const configured = process.env.WORKSPACE_ORIGIN?.trim()
   if (!configured && process.env.NODE_ENV === 'production') return null
 

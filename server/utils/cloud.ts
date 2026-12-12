@@ -44,6 +44,11 @@ export type RemoteKind = typeof remoteKinds[number]
 
 let binaryCache: string | null | undefined
 
+/** Путь к rclone или null (нужен cloud-oauth.ts). */
+export function rcloneBinary(): Promise<string | null> {
+  return binary()
+}
+
 async function binary(): Promise<string | null> {
   if (binaryCache !== undefined) return binaryCache
   for (const candidate of binaryCandidates) {

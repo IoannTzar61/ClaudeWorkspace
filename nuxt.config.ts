@@ -31,6 +31,13 @@ export default defineNuxtConfig({
       }],
     },
   },
+  // Nuxt 4.7 сам передаёт Vite устаревшую опцию css.devSourcemap (предупреждение при каждой сборке).
+  // Убираем её: в production карты исходников всё равно выключены.
+  hooks: {
+    'vite:extendConfig'(config) {
+      if (config.css && 'devSourcemap' in config.css) delete (config.css as { devSourcemap?: boolean }).devSourcemap
+    },
+  },
   nitro: {
     preset: 'node-server',
     externals: {

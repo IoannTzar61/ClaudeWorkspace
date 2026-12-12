@@ -222,6 +222,25 @@ async function startDetached(name: string, args: string[]) {
   return unit
 }
 
+/**
+ * Шаги установки (службы, fail2ban, браузер, nginx) должны быть выполнены для текущей версии.
+ * При обновлении их запускает cw-update прежней версии, а в нём новых шагов может не быть.
+ * Поэтому панель при запуске сверяет support.json со своей версией и при расхождении
+ * один раз запускает cw-update --post-install (он сам дождётся конца обновления).
+ */
+export async function ensurePostInstall() {
+  const version = currentVersion()
+  if (version === 'dev' || !tools()) return
+  if (readJson(join(dataDir(), 'support.json'))?.version === version) return
+  if (!readText(join(binDir, 'cw-update')).includes('--post-install)')) return
+  try {
+    const unit = await startDetached('post-install', [join(binDir, 'cw-update'), '--post-install'])
+    console.info(`[instance] шаги установки ${version} запущены: ${unit}`)
+  } catch (error) {
+    console.warn('[instance] не удалось запустить шаги установки:', (error as Error).message)
+  }
+}
+
 export async function startUpdate(tag: unknown) {
   assertIdle()
   const status = instanceStatus()

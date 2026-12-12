@@ -2422,8 +2422,8 @@ const cloudFormBusy = ref(false)
 const cloudFormError = ref('')
 const cloudKinds = [
   { value: 'yandex-webdav', label: 'Яндекс.Диск (пароль приложения)' },
-  { value: 'yandex-oauth', label: 'Яндекс.Диск (токен rclone)' },
-  { value: 'google-drive', label: 'Google Drive (токен rclone)' },
+  { value: 'yandex-oauth', label: 'Яндекс.Диск (вход в аккаунт)' },
+  { value: 'google-drive', label: 'Google Drive (вход в аккаунт)' },
   { value: 'mailru', label: 'Облако Mail.ru (пароль приложения)' },
   { value: 'webdav', label: 'Другой WebDAV (Nextcloud и т. п.)' },
 ]
@@ -2540,6 +2540,71 @@ async function addCloudRemote() {
     cloudFormBusy.value = false
   }
 }
+
+type CloudOAuthJob = { id: string; kind: string; name: string; status: string; message: string; startedAt: number }
+const cloudOAuth = ref<CloudOAuthJob | null>(null)
+const cloudOAuthUrl = ref('')
+let cloudOAuthTimer: ReturnType<typeof setInterval> | null = null
+const cloudOAuthActive = computed(() => !!cloudOAuth.value && ['starting', 'waiting', 'exchanging'].includes(cloudOAuth.value.status))
+
+function stopCloudOAuthPoll() {
+  if (cloudOAuthTimer) clearInterval(cloudOAuthTimer)
+  cloudOAuthTimer = null
+}
+
+async function pollCloudOAuth() {
+  try {
+    const job = (await request<{ job: CloudOAuthJob | null }>('/api/cloud/oauth/status')).job
+    cloudOAuth.value = job
+    if (!job || !['starting', 'waiting', 'exchanging'].includes(job.status)) {
+      stopCloudOAuthPoll()
+      if (job?.status === 'done') {
+        cloudForm.value = { name: '', kind: cloudForm.value.kind, user: '', pass: '', url: '', token: '' }
+        browserDialog.value?.close()
+        await loadCloud()
+      }
+    }
+  } catch (caught) {
+    stopCloudOAuthPoll()
+    if (!expireSession(caught)) cloudFormError.value = errorText(caught, 'Не удалось узнать состояние входа.')
+  }
+}
+
+/** v0.9.4 (2.9): вход в Google/Яндекс во встроенном браузере сервера, токен rclone получает сам. */
+async function startCloudOAuth() {
+  cloudFormError.value = ''
+  cloudOAuthUrl.value = ''
+  cloudFormBusy.value = true
+  try {
+    cloudOAuth.value = (await request<{ job: CloudOAuthJob }>('/api/cloud/oauth/start', 'POST', { kind: cloudForm.value.kind, name: cloudForm.value.name })).job
+    if (cloudOAuth.value.status === 'waiting') void openBrowserWindow()
+    stopCloudOAuthPoll()
+    cloudOAuthTimer = setInterval(() => { void pollCloudOAuth() }, 2000)
+  } catch (caught) {
+    if (!expireSession(caught)) cloudFormError.value = errorText(caught, 'Не удалось начать вход.')
+  } finally {
+    cloudFormBusy.value = false
+  }
+}
+
+async function completeCloudOAuth() {
+  if (!cloudOAuth.value) return
+  try {
+    cloudOAuth.value = (await request<{ job: CloudOAuthJob }>('/api/cloud/oauth/complete', 'POST', { id: cloudOAuth.value.id, url: cloudOAuthUrl.value })).job
+    await pollCloudOAuth()
+  } catch (caught) {
+    if (!expireSession(caught)) cloudFormError.value = errorText(caught, 'Адрес не подошёл.')
+  }
+}
+
+async function cancelCloudOAuth() {
+  if (!cloudOAuth.value) return
+  try {
+    cloudOAuth.value = (await request<{ job: CloudOAuthJob }>('/api/cloud/oauth/cancel', 'POST', { id: cloudOAuth.value.id })).job
+  } catch { /* состояние обновит следующий опрос */ }
+  stopCloudOAuthPoll()
+}
+onBeforeUnmount(stopCloudOAuthPoll)
 
 function askRemoveCloudRemote(name: string) {
   openConfirm({
@@ -3028,6 +3093,12 @@ const browserUrl = ref('')
 const browserBusy = ref(false)
 const browserError = ref('')
 const browserInfo = ref<BrowserInfo | null>(null)
+// Мини-диагностика (0.9.4): показывается при ошибке запуска или по кнопке «Диагностика».
+type BrowserCheck = { id: string; ok: boolean; text: string }
+const browserChecks = ref<BrowserCheck[]>([])
+const browserDiagBusy = ref(false)
+// Предупреждение от запущенного браузера (например, сетевые ограничения не применились).
+const browserWarning = computed(() => browserInfo.value?.state === 'running' ? browserInfo.value.message : '')
 // Размер окна: «window» — большое окно с ручкой изменения размера, «max» — на всё окно вкладки.
 // Отдельно — настоящий полноэкранный режим (Fullscreen API) для обёртки окна.
 type BrowserSize = 'window' | 'max'
@@ -3069,19 +3140,93 @@ onMounted(() => {
 })
 onBeforeUnmount(() => document.removeEventListener('fullscreenchange', onBrowserFullscreenChange))
 
+async function loadBrowserDiag() {
+  browserDiagBusy.value = true
+  try {
+    browserChecks.value = (await request<{ checks: BrowserCheck[] }>('/api/browser/diag')).checks
+  } catch (caught) {
+    if (!expireSession(caught)) browserChecks.value = [{ id: 'diag', ok: false, text: errorText(caught, 'Диагностика недоступна.') }]
+  } finally {
+    browserDiagBusy.value = false
+  }
+}
+
+function toggleBrowserDiag() {
+  if (browserChecks.value.length) browserChecks.value = []
+  else void loadBrowserDiag()
+}
+
 async function openBrowserWindow() {
   browserError.value = ''
   browserUrl.value = ''
-  browserDialog.value?.showModal()
+  browserChecks.value = []
+  if (!browserDialog.value?.open) browserDialog.value?.showModal()
   browserBusy.value = true
   try {
     const result = await request<{ status: BrowserInfo; url: string | null }>('/api/browser/session', 'POST', {})
     browserInfo.value = result.status
     browserUrl.value = result.url || ''
   } catch (caught) {
-    if (!expireSession(caught)) browserError.value = errorText(caught, 'Не удалось открыть браузер сервера.')
+    if (!expireSession(caught)) {
+      browserError.value = errorText(caught, 'Не удалось открыть браузер сервера.')
+      void loadBrowserDiag()
+    }
   } finally {
     browserBusy.value = false
+  }
+}
+
+async function resetBrowserProfileWindow() {
+  if (!window.confirm('Очистить профиль браузера? Все входы на сайты (Google, Яндекс, claude.ai и другие) сбросятся, вкладки закроются. Прошлый профиль сохранится на сервере до следующей очистки.')) return
+  browserBusy.value = true
+  browserError.value = ''
+  try {
+    browserInfo.value = await request<BrowserInfo>('/api/browser/reset-profile', 'POST', {})
+    browserUrl.value = ''
+    browserError.value = ''
+    browserChecks.value = []
+  } catch (caught) {
+    if (!expireSession(caught)) browserError.value = errorText(caught, 'Не удалось очистить профиль.')
+  } finally {
+    browserBusy.value = false
+  }
+}
+
+// Стартовые страницы (0.9.4): хранит сервер, применяются при следующем запуске браузера.
+const browserPagesOpen = ref(false)
+const browserPagesText = ref('')
+const browserPagesNote = ref('')
+const browserPagesBusy = ref(false)
+
+async function toggleBrowserPages() {
+  if (browserPagesOpen.value) { browserPagesOpen.value = false; return }
+  browserPagesNote.value = ''
+  browserPagesBusy.value = true
+  try {
+    const result = await request<{ urls: string[] }>('/api/browser/start-pages')
+    browserPagesText.value = result.urls.join('\n')
+    browserPagesOpen.value = true
+  } catch (caught) {
+    if (!expireSession(caught)) browserError.value = errorText(caught, 'Не удалось прочитать стартовые страницы.')
+  } finally {
+    browserPagesBusy.value = false
+  }
+}
+
+async function saveBrowserPages() {
+  browserPagesBusy.value = true
+  browserPagesNote.value = ''
+  try {
+    const urls = browserPagesText.value.split(/\s+/).map(url => url.trim()).filter(Boolean)
+    const result = await request<{ urls: string[] }>('/api/browser/start-pages', 'POST', { urls })
+    browserPagesText.value = result.urls.join('\n')
+    browserPagesNote.value = result.urls.length
+      ? 'Сохранено. Страницы откроются при следующем запуске браузера (после «Остановить»).'
+      : 'Сохранено: при запуске будет открываться новая вкладка.'
+  } catch (caught) {
+    if (!expireSession(caught)) browserPagesNote.value = errorText(caught, 'Не удалось сохранить.')
+  } finally {
+    browserPagesBusy.value = false
   }
 }
 
@@ -3977,6 +4122,29 @@ async function stopBrowserWindow() {
               @click="openBrowserTab"
             ><span aria-hidden="true">↗</span><span class="browser-tool-label">Вкладка</span></button>
             <button
+              class="browser-tool"
+              type="button"
+              :disabled="browserDiagBusy"
+              :aria-pressed="browserChecks.length > 0"
+              title="Проверить Docker, образ, сеть и порты браузера"
+              @click="toggleBrowserDiag"
+            ><span aria-hidden="true">🩺</span><span class="browser-tool-label">Диагностика</span></button>
+            <button
+              class="browser-tool"
+              type="button"
+              :disabled="browserPagesBusy"
+              :aria-pressed="browserPagesOpen"
+              title="Стартовые страницы браузера"
+              @click="toggleBrowserPages"
+            ><span aria-hidden="true">🏠</span><span class="browser-tool-label">Стартовые</span></button>
+            <button
+              class="browser-tool browser-tool-danger"
+              type="button"
+              :disabled="browserBusy"
+              title="Очистить профиль: сбросить все входы на сайты"
+              @click="resetBrowserProfileWindow"
+            ><span aria-hidden="true">⟲</span><span class="browser-tool-label">Очистить профиль</span></button>
+            <button
               class="browser-tool browser-tool-danger"
               type="button"
               :disabled="browserBusy"
@@ -3994,6 +4162,28 @@ async function stopBrowserWindow() {
         </header>
         <p v-if="browserBusy && !browserUrl" class="browser-status">Запускаем браузер…</p>
         <p v-if="browserError" class="connection-error browser-status" role="alert">{{ browserError }}</p>
+        <p v-if="browserWarning" class="browser-status browser-warning" role="status">⚠ {{ browserWarning }}</p>
+        <div v-if="browserPagesOpen" class="browser-diag">
+          <label class="browser-status" for="browser-start-pages">Стартовые страницы: по одному адресу в строке, до 10. Пусто — новая вкладка.</label>
+          <textarea id="browser-start-pages" v-model="browserPagesText" class="browser-pages" rows="3" spellcheck="false" placeholder="https://example.com/"></textarea>
+          <p v-if="browserPagesNote" class="browser-status" role="status">{{ browserPagesNote }}</p>
+          <div class="browser-diag-actions">
+            <button type="button" class="button connection-refresh" :disabled="browserPagesBusy" @click="saveBrowserPages">Сохранить</button>
+            <button type="button" class="button connection-refresh" @click="browserPagesOpen = false">Закрыть</button>
+          </div>
+        </div>
+        <div v-if="browserChecks.length || browserDiagBusy || (browserError && !browserBusy)" class="browser-diag">
+          <p v-if="browserDiagBusy" class="browser-status">Проверяем…</p>
+          <ul v-if="browserChecks.length" class="browser-checks">
+            <li v-for="check in browserChecks" :key="check.id" :class="{ bad: !check.ok }">
+              <span aria-hidden="true">{{ check.ok ? '✓' : '✗' }}</span> {{ check.text }}
+            </li>
+          </ul>
+          <div class="browser-diag-actions">
+            <button v-if="!browserUrl" type="button" class="button connection-refresh" :disabled="browserBusy" @click="openBrowserWindow">Повторить запуск</button>
+            <button type="button" class="button connection-refresh" :disabled="browserDiagBusy" @click="loadBrowserDiag">Проверить снова</button>
+          </div>
+        </div>
         <iframe
           v-if="browserUrl"
           class="browser-frame"
@@ -4525,6 +4715,26 @@ async function stopBrowserWindow() {
               </p>
             </template>
             <template v-else>
+              <div class="connection-copy">
+                <p>
+                  <strong>Проще всего:</strong> впишите имя диска и войдите в аккаунт прямо во встроенном браузере сервера.
+                  Токен панель получит сама, вставлять ничего не нужно.
+                </p>
+                <div class="connection-actions">
+                  <button type="button" class="button primary" :disabled="cloudFormBusy || cloudOAuthActive || !cloudForm.name" @click="startCloudOAuth">🌐 Войти через встроенный браузер</button>
+                  <button v-if="cloudOAuthActive" type="button" class="button" @click="cancelCloudOAuth">Отменить вход</button>
+                  <button v-if="cloudOAuthActive && cloudOAuth?.status === 'waiting'" type="button" class="button" @click="openBrowserWindow">Показать браузер</button>
+                </div>
+                <p v-if="cloudOAuth" :class="cloudOAuth.status === 'error' ? 'connection-error' : ''" role="status">{{ cloudOAuth.message }}</p>
+                <template v-if="cloudOAuth?.status === 'waiting'">
+                  <p><small>Если после входа браузер показал «Не удаётся получить доступ к сайту 127.0.0.1», а здесь ничего не изменилось, скопируйте адрес из его строки и вставьте сюда:</small></p>
+                  <div class="connection-actions">
+                    <input v-model="cloudOAuthUrl" type="text" placeholder="http://127.0.0.1:53682/?state=…&amp;code=…" autocomplete="off">
+                    <button type="button" class="button" :disabled="!cloudOAuthUrl" @click="completeCloudOAuth">Готово</button>
+                  </div>
+                </template>
+              </div>
+              <p class="connection-copy"><small>Запасной способ: токен с вашего компьютера.</small></p>
               <label class="agent-field">
                 Токен <small>JSON целиком</small>
                 <textarea v-model="cloudForm.token" rows="3" required placeholder="{&quot;access_token&quot;:&quot;…&quot;,…}" />
@@ -5059,6 +5269,13 @@ async function stopBrowserWindow() {
 .browser-tool-danger:hover:not(:disabled) { border-color: var(--danger); background: var(--danger-bg); }
 .browser-tool-close { width: 34px; padding: 0; justify-content: center; font-size: 1.2rem; }
 .browser-status { margin: 12px 14px 0; color: var(--muted); }
+.browser-warning { color: var(--danger); }
+.browser-diag { margin: 10px 14px 0; display: grid; gap: 10px; }
+.browser-checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.browser-checks li span { display: inline-block; width: 1.2em; }
+.browser-checks li.bad { color: var(--danger); }
+.browser-diag-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.browser-pages { width: 100%; box-sizing: border-box; font: 13px/1.4 ui-monospace, monospace; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; resize: vertical; }
 .browser-shell .browser-frame { flex: 1; width: 100%; height: auto; min-height: 0; border: 0; border-radius: 0; background: #000; }
 @media (max-width: 900px) {
   .browser-tool-label { display: none; }

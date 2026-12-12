@@ -195,6 +195,8 @@ export default defineEventHandler(async (event) => {
         chatServer,
         // «Обычный чат»: обновление панели по праву учётки и доверенные папки этого чата.
         panelUpdate: !project && canUpdatePanel(user),
+        // Встроенный браузер: в нём сессии владельца, поэтому только главная учётка и только там, где есть доступ к серверу.
+        browser: user.primary && serverAccess,
         folders: project ? undefined : {
           owner: { primary: user.primary, username: user.username },
           list: () => listChatFolders(chat.id),

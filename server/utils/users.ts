@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { Algorithm, hash } from '@node-rs/argon2'
+import { hash } from '@node-rs/argon2'
 import { createError } from 'h3'
 import { getDatabase, primaryAdminId } from './database'
 import { removeChatFiles } from './attachments'
@@ -161,7 +161,8 @@ export function requirePassword(input: unknown, field = 'Пароль'): string 
 
 export function hashPassword(password: string): Promise<string> {
   // Те же параметры, что в scripts/hash-password.mjs.
-  return hash(password, { algorithm: Algorithm.Argon2id, memoryCost: 65_536, timeCost: 3, parallelism: 1, outputLen: 32 })
+  // 2 = Algorithm.Argon2id: в типах пакета это const enum, при verbatimModuleSyntax его нельзя импортировать.
+  return hash(password, { algorithm: 2, memoryCost: 65_536, timeCost: 3, parallelism: 1, outputLen: 32 })
 }
 
 function requireUsername(input: unknown): string {

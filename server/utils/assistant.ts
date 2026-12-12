@@ -43,6 +43,8 @@ type AssistantRequest = {
   chatServer?: boolean
   /** «Обычный чат» учётки с правом «Обновлять панель»: инструмент PanelUpdate. */
   panelUpdate?: boolean
+  /** Инструмент «Browser» (v0.9.4): встроенный браузер сервера, только главная учётка. */
+  browser?: boolean
   /** «Обычный чат»: доверенные папки этого чата. */
   folders?: FolderAccess
   model?: ModelChoice
