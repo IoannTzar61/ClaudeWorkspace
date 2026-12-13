@@ -3,7 +3,8 @@
 #   cw-publish                       ветка draft/ДАТА — проверить и слить на GitHub, затем выпустить релиз
 #   cw-publish --main -m "текст"     сразу в main
 #   cw-publish --main --tag v0.3.0   в main и выпустить версию (панели увидят обновление)
-#   --from draft/v0.9.4              сначала влить ветку со скриптами (deploy/, install.sh), только fast-forward
+#   --from draft/v0.9.7              сначала влить ветку со скриптами (deploy/, install.sh), только fast-forward;
+#                                    по умолчанию — текущая ветка, если это не main. В конце — возврат на неё.
 #   --no-check                       без тестов, проверки типов и пробной сборки (не рекомендуется)
 # Код панели берётся из черновика, install.sh и deploy/ — из рабочей копии репозитория.
 set -euo pipefail
@@ -29,6 +30,20 @@ done
 [ -z "$tag" ] || [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || cw_die "версия в виде v1.2.3."
 export GIT_SSH_COMMAND="ssh -i $KEY -o IdentitiesOnly=yes"
 cd "$REPO_DIR"
+# Ключ и для ручного git в этой копии (push, fetch).
+git config core.sshCommand "$GIT_SSH_COMMAND"
+start=$(git symbolic-ref --short -q HEAD || git rev-parse HEAD)
+git diff --quiet && git diff --cached --quiet \
+  || cw_die "в $REPO_DIR есть незакоммиченные правки (ветка $start) — сначала git commit."
+# Запуск с черновой ветки без --from потерял бы её deploy/ и install.sh.
+if [ -z "$from" ] && [ "$start" != main ] && [ "$start" != "$branch" ]; then
+  from=$start; echo "Вливается текущая ветка $from (--from по умолчанию)."
+fi
+back() {
+  git checkout -q "$start" 2>/dev/null || { echo "Внимание: не удалось вернуться на ветку $start." >&2; return 0; }
+  # Черновая ветка, влитая в main, догоняет его (коммит версии), только fast-forward.
+  [ "$from" = "$start" ] && [ "$branch" = main ] && git merge -q --ff-only main 2>/dev/null || true
+}
 git fetch -q origin
 git checkout -q main 2>/dev/null || true
 git pull -q --ff-only origin main 2>/dev/null || true
@@ -64,5 +79,5 @@ git add -A
 if git diff --cached --quiet; then echo "Изменений нет."; else git commit -q -m "$msg"; fi
 git push -q origin "$branch"
 if [ -n "$tag" ]; then git tag -a "$tag" -m "$msg"; git push -q origin "$tag"; fi
-[ "$branch" = main ] || git checkout -q main
-echo "Выложено: $branch${tag:+, версия $tag}"
+back
+echo "Выложено: $branch${tag:+, версия $tag}. Рабочая копия на ветке $start."
