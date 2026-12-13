@@ -22,12 +22,14 @@
   Копии app.vue до шагов: `/root/cw-097-work/app.vue.orig`, `app.vue.step-a`. Пробная сборка: `/root/cw-097-work/build.sh`.
 
 ## Следующий шаг
-1.2 — продолжить с шага c (сделаны a, b). Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
+1.2 — продолжить с шага d (сделаны a, b, c; app.vue 243→225 КБ). Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
 Замер app.vue: script 149 КБ (стр. 1–3298), template 111 КБ (3300–5011), scoped CSS 14,5 КБ.
 Порядок (после каждого шага — сборка в копии и сравнение поведения):
   a) scoped CSS → `app/assets/app-scoped.css` (`<style scoped src>`), −14,5 КБ;
   b) окно браузера → `components/BrowserWindow.vue` (script 3132–3298 + его dialog);
-  c) облака → `components/CloudSettings.vue` (script 2448–2728 + секция settings-panel-cloud);
+  c) ГОТОВО: вкладка «Облако» → `components/CloudSettings.vue` (19 КБ). Окно выбора файла
+     cloudDialog/openCloud/browseCloud осталось в app.vue (связано с вложениями чата);
+     связь: props cloud+reload, события open/confirm/expired/browser-open/browser-close;
   d) остальные вкладки настроек (usage, server, updates, look, access) — по одной;
   e) общее состояние (currentUser, тосты, confirm) — в `app/composables/`.
   f) BrowserWindow пока подключает весь app-scoped.css (дубль ~3 КБ gzip) — после c/d разнести
