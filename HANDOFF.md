@@ -283,3 +283,22 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Не проверено вживую: 📎, Ctrl+V скриншота (имя «скриншот-…»), перетаскивание в чат (подсветка), уменьшение больших
   картинок, удаление вложения во время загрузки, лимит 10 файлов, файл из облака (☁).
 - **Следующий шаг:** `CloudDialog.vue` (окно облака, ~7 КБ скрипта + разметка), затем настройки чата/сессия, чтобы < 60 КБ.
+
+## 2026-12-14 — п. 1.2e (e11): окно облака вынесено в components/CloudDialog.vue (в черновике, не выпущено)
+- `app/components/CloudDialog.vue`: окно «Файл из облака / Сохранить в облако / Резервная копия базы» — выбор диска,
+  крошки пути, список, свободное место, «Сохранить/Сделать копию в эту папку». Состояние внутри (purpose, remote, path,
+  entries, about, busy, error, done). Код дословный, кроме имён (cloudPath → path, browseCloud → browse, cloudHere → saveHere).
+  Наружу: open(purpose, remotes), setLocation(remote, path), close(); событие expired (проверка 401 как в CloudSettings).
+  Scoped-стили .connection-* скопированы из app.vue; .cloud-* лежат в workspace.css (глобально), не трогались.
+- В app.vue остались cloud/loadCloud (их использует CloudSettings), openCloud (грузит список, при отсутствии дисков
+  открывает вкладку «Облако», иначе cloudDialog.open), openCloudRemote (setLocation + openCloud) и pickCloudEntry —
+  теперь prop `attach(entry, remote)`: работает с вложениями, сам закрывает окно, при отказе (10 файлов, 25 МБ)
+  возвращает текст ошибки, его показывает окно. Типы → `utils/cloud.ts` (CloudRemote, CloudEntry, CloudAbout, CloudInfo).
+- Отличие: сброс ошибки/сообщения окна теперь после загрузки списка дисков, а не до (окно в этот момент закрыто — не видно).
+  Список дисков передаётся в open() аргументом, т. к. prop обновился бы только на следующем тике.
+- app.vue: 77,7 → 71,8 КБ. Сборка ок, typecheck 0, тесты 37/37.
+- Откат: `cp /root/cw-097-work/app.vue.step-e11 …/project-draft/app/app.vue`, удалить CloudDialog.vue и utils/cloud.ts.
+- Не проверено вживую: ☁ в поле ввода (файл из облака), «☁ В облако» у файла в ленте, «Открыть» и «Резервная копия базы»
+  во вкладке «Облако», переход по папкам/крошкам, смена диска, ошибки «до 10 файлов» и «больше 25 МБ».
+- **Следующий шаг:** до цели < 60 КБ ещё ~12 КБ: настройки чата (режим/модель/глубина, applyAgentSettings) и сессия/вход
+  (loadSession, login, setup) — кандидаты в useChatSettings / useSession.
