@@ -5,7 +5,8 @@ import { promisify } from 'node:util'
 import { DatabaseSync } from 'node:sqlite'
 import { createError, type H3Event } from 'h3'
 import { getDatabase } from './database'
-import { maxUploadBytes } from './attachments'
+// Файл из облака читается в память целиком, поэтому здесь прежний лимит 25 МБ (загрузка в чат — до 2 ГБ потоком).
+const maxUploadBytes = 25 * 1024 * 1024
 import { requireUser, type SessionUser } from './auth'
 
 /** Облако — только главной учётке: в нём личные файлы и ключи доступа. */

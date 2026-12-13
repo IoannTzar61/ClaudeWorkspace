@@ -105,7 +105,8 @@ type ClaudeRuntime = SubscriptionRuntime | (ClaudeDirectories & { mode: 'claude'
 const loopback = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 // Внешний таймаут в messages.post.ts всегда на 30 с больше, чтобы первым срабатывал этот.
 // Обычный чат теперь тоже ждёт подтверждений веба и коннекторов — как режимы проекта. Было 300_000.
-const turnTimeoutMs = 570_000
+// v0.9.6: 30 мин — FolderConvert (видео, OCR больших PDF) и распаковка больших архивов. Было 570_000.
+const turnTimeoutMs = 1_770_000
 const projectTurnTimeoutMs = 570_000
 // Временно: 2 ч вместо 30 мин под лимит 400 действий. Вернуть: 1_770_000 и 120_000.
 const shellTurnTimeoutMs = 7_170_000

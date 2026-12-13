@@ -346,7 +346,7 @@ const readyFiles = computed(() => pendingFiles.value.filter(file => file.status 
 const uploading = computed(() => pendingFiles.value.some(file => file.status === 'uploading'))
 const fileInput = ref<HTMLInputElement | null>(null)
 const fileDropActive = ref(false)
-const uploadLimit = 25 * 1024 * 1024
+const uploadLimit = 2 * 1024 * 1024 * 1024
 const filesPerMessage = 10
 let pendingKey = 0
 const draftsByChat = new Map<string, string>()
@@ -2411,7 +2411,7 @@ async function uploadPending(chatId: string, entry: PendingFile, file: File) {
   } catch (caught) {
     if (expireSession(caught)) return
     entry.status = 'error'
-    entry.error = caught instanceof RequestError && caught.status === 413 ? 'больше 25 МБ'
+    entry.error = caught instanceof RequestError && caught.status === 413 ? 'больше 2 ГБ'
       : caught instanceof RequestError && caught.status === 429 ? 'слишком много файлов'
         : 'не загрузился'
   }
@@ -2438,7 +2438,7 @@ function addFiles(files: Iterable<File>) {
     const entry = list[list.length - 1]!
     if (file.size > uploadLimit && !file.type.startsWith('image/')) {
       entry.status = 'error'
-      entry.error = 'больше 25 МБ'
+      entry.error = 'больше 2 ГБ'
       continue
     }
     void uploadPending(chatId, entry, file)

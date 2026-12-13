@@ -23,7 +23,7 @@ import { agentForChat } from '../../../utils/agents'
 import { parseSlashCommand, skillPrompt } from '../../../utils/skills'
 import { allowConnectorAlways, connectorAlwaysAllowed } from '../../../utils/connectors'
 import { canUpdatePanel } from '../../../utils/instance'
-import { addChatFolder, listChatFolders } from '../../../utils/folders'
+import { addChatFolder, listChatFolders, placeUpload } from '../../../utils/folders'
 
 /** Чаты, где идёт ответ; значение — принадлежит ли чат главной учётке. */
 const activeChats = new Map<string, boolean>()
@@ -33,7 +33,8 @@ const encoder = new TextEncoder()
 // чтобы ответ завершался внутренним таймаутом и успевал сохранить частичный текст.
 // Временно 2 ч для Сервер/AUTO (был лимит 400 действий, сейчас 150). Вернуть: 1_800_000.
 function outerTimeout(serverAccess: boolean) {
-  return serverAccess ? 7_200_000 : 600_000
+  // v0.9.6: 30 минут и без доступа к серверу — конвертация видео и большие архивы идут долго.
+  return serverAccess ? 7_200_000 : 1_800_000
 }
 
 function isTimeout(failure: unknown) {
@@ -132,7 +133,14 @@ export default defineEventHandler(async (event) => {
       history = recentChatContext(chat.id)
     }
     if (uploads.length) {
-      const prepared = attachmentsForModel(uploads, serverAccess)
+      // Без доступа к серверу файл копируется в область учётки, папка сразу выдаётся этому чату (v0.9.6).
+      const owner = { primary: user.primary, username: user.username }
+      const place = serverAccess || project ? undefined : (row: { chat_id: string; path: string; name: string }) => {
+        const placed = placeUpload(owner, chat.id, row.path, row.name)
+        addChatFolder(chat.id, placed.folder)
+        return placed.path
+      }
+      const prepared = attachmentsForModel(uploads, serverAccess, place)
       modelBlocks = prepared.blocks
       modelPrompt = (modelPrompt || 'Посмотри приложенные файлы.') + '\n\n' + prepared.note
     }

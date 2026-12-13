@@ -1,6 +1,7 @@
-import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
-  realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeSync, chmodSync, existsSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { constants, closeSync, copyFileSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
+  realpathSync, renameSync, rmdirSync, rmSync, statfsSync, unlinkSync, writeSync, chmodSync, existsSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { getDatabase } from './database'
 
 /**
@@ -150,7 +151,7 @@ type Resolved = { path: string; folder: string }
  * Проверяет путь операции: внутри одной из выданных папок (по realpath), не защищён, не секрет.
  * Папки из хранилища тоже перепроверяются: их могли заменить ссылкой после выдачи.
  */
-function resolveInFolders(owner: FolderOwner, folders: string[], input: unknown, withChildren = false): Resolved {
+export function resolveInFolders(owner: FolderOwner, folders: string[], input: unknown, withChildren = false): Resolved {
   const raw = cleanInput(input)
   if (!isAbsolute(raw)) throw new Error('Нужен абсолютный путь внутри разрешённой папки.')
   if (!folders.length) throw new Error('Нет разрешённых папок. Сначала вызови RequestFolder.')
@@ -315,4 +316,285 @@ export function folderMove(owner: FolderOwner, folders: string[], fromInput: unk
   }
   renameSync(from, to)
   return `Перенесено: ${from} → ${to}.`
+}
+
+/* ---------- Загрузки и архивы (v0.9.6) ---------- */
+
+/**
+ * Файл, который обычная учётка приложила в чат, копируется в её область: <область>/uploads/<8 знаков id чата>/.
+ * Эта папка выдаётся чату без отдельного подтверждения: пользователь сам прислал файл, а область и так его.
+ * Исходник в /var/lib/claude-workspace/uploads остаётся (из него панель отдаёт файл в чате).
+ */
+export function placeUpload(owner: FolderOwner, chatId: string, source: string, name: string): { folder: string; path: string } {
+  if (owner.primary) throw new Error('Главной учётке копия не нужна: у неё есть доступ к серверу.')
+  if (!/^[a-f0-9-]{36}$/.test(chatId)) throw new Error('Неверный чат.')
+  const clean = basename(name)
+  if (!clean || clean === '.' || clean === '..' || clean.includes('\0')) throw new Error('Неверное имя файла.')
+  const folder = prepareFolder(owner, 'uploads/' + chatId.slice(0, 8))
+  const ext = extname(clean)
+  const stem = clean.slice(0, clean.length - ext.length) || 'file'
+  for (let n = 0; n < 100; n++) {
+    const path = join(folder, n ? `${stem}-${n}${ext}` : clean)
+    if (existsSync(path) || isLink(path)) continue
+    copyFileSync(source, path, constants.COPYFILE_EXCL)
+    return { folder, path }
+  }
+  throw new Error('Слишком много файлов с таким именем.')
+}
+
+export function isLink(path: string) {
+  try { return lstatSync(path).isSymbolicLink() } catch { return false }
+}
+
+// v0.9.6: лимиты подняты — они защищают только диск (zip-бомбы), а не ограничивают обычную работу.
+export const maxExtractFiles = Number(process.env.CW_EXTRACT_MAX_FILES) || 100_000
+export const maxExtractBytes = 20 * 1024 * 1024 * 1024
+const extractTimeoutMs = 280_000
+const archiveSuffix = /\.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|txz|tbz2?|zip|tar|gz|7z|rar|xz|bz2|lzma|cab|iso|arj|lzh|wim|docx|xlsx|pptx|odt|ods|odp|epub|jar)$/i
+
+/*
+ * Распаковка на Python из стандартной библиотеки (zipfile, tarfile, gzip): unzip на сервере может не быть.
+ * Всё создаётся только внутри новой пустой папки: «..», абсолютные пути, ссылки, устройства пропускаются,
+ * существующие файлы не перезаписываются (open 'xb'). Лимиты числа файлов и общего объёма проверяются
+ * до записи по заголовкам и ещё раз по фактически записанным байтам (защита от zip-бомб).
+ */
+const extractScript = String.raw`
+import sys, os, zipfile, tarfile, gzip, stat
+src, dest, maxfiles, maxbytes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+os.umask(0o022)
+def fail(m):
+    print(m, file=sys.stderr); sys.exit(2)
+state = {'files': 0, 'bytes': 0, 'skipped': 0}
+def rel(name):
+    parts = [p for p in name.replace('\\', '/').split('/') if p not in ('', '.')]
+    if not parts or any(p == '..' or '\0' in p for p in parts): return None
+    return os.path.join(dest, *parts)
+def copy(reader, out):
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if os.path.islink(os.path.dirname(out)): fail('link')
+    try: w = open(out, 'xb')
+    except FileExistsError:
+        state['skipped'] += 1; return
+    with w:
+        while True:
+            b = reader.read(1 << 20)
+            if not b: break
+            state['bytes'] += len(b)
+            if state['bytes'] > maxbytes: fail('too-big')
+            w.write(b)
+    state['files'] += 1
+    if state['files'] > maxfiles: fail('too-many')
+os.mkdir(dest, 0o755)
+if zipfile.is_zipfile(src):
+    with zipfile.ZipFile(src) as z:
+        infos = z.infolist()
+        if len(infos) > maxfiles: fail('too-many')
+        if sum(i.file_size for i in infos) > maxbytes: fail('too-big')
+        for i in infos:
+            out = rel(i.filename)
+            if out is None or stat.S_ISLNK(i.external_attr >> 16):
+                state['skipped'] += 1; continue
+            if i.is_dir(): os.makedirs(out, exist_ok=True); continue
+            with z.open(i) as r: copy(r, out)
+elif tarfile.is_tarfile(src):
+    with tarfile.open(src) as t:
+        members = []
+        for m in t:
+            if len(members) > maxfiles: fail('too-many')
+            members.append(m)
+        if sum(m.size for m in members if m.isfile()) > maxbytes: fail('too-big')
+        for m in members:
+            out = rel(m.name)
+            if out is None or not (m.isfile() or m.isdir()):
+                state['skipped'] += 1; continue
+            if m.isdir(): os.makedirs(out, exist_ok=True); continue
+            with t.extractfile(m) as r: copy(r, out)
+else:
+    with open(src, 'rb') as f: magic = f.read(2)
+    if magic != b'\x1f\x8b': fail('unsupported')
+    name = os.path.basename(src)
+    name = name[:-3] if name.lower().endswith('.gz') and len(name) > 3 else name + '.out'
+    with gzip.open(src) as r: copy(r, os.path.join(dest, name))
+print(state['files'], state['bytes'], state['skipped'])
+`
+
+function runExtract(source: string, destination: string, maxBytes: number): Promise<string> {
+  return new Promise((done, reject) => {
+    execFile('python3', ['-I', '-c', extractScript, source, destination, String(maxExtractFiles), String(maxBytes)],
+      { timeout: extractTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } },
+      (error, stdout, stderr) => {
+        if (!error) return done(String(stdout).trim())
+        const code = String(stderr).trim().split('\n').pop() ?? ''
+        const reasons: Record<string, string> = {
+          'too-many': `в архиве больше ${maxExtractFiles} файлов`,
+          'too-big': `распакованный объём больше ${Math.round(maxBytes / 1024 / 1024)} МБ`,
+          unsupported: 'формат не поддерживается (можно zip, tar, tar.gz/tgz, tar.xz, tar.bz2, gz, а также docx/xlsx/pptx/odt)',
+          link: 'в архиве есть ссылки на папки',
+        }
+        if (error.killed) return reject(new Error('распаковка заняла больше 280 секунд'))
+        const failure = new Error(reasons[code] ?? ('архив повреждён или не читается (' + code.slice(0, 200) + ')'))
+        // Неизвестный формат или «битый» для Python архив (зашифрованный zip, zip64, rar внутри .zip) пробуем через 7z.
+        if (code === 'unsupported' || !reasons[code]) Object.assign(failure, { fallback: true })
+        reject(failure)
+      })
+  })
+}
+
+/** Распаковать архив внутри разрешённых папок в новую папку (по умолчанию рядом с архивом, имя без расширения). */
+export async function folderExtract(owner: FolderOwner, folders: string[], input: unknown, toInput?: unknown,
+  password?: string): Promise<string> {
+  const { path: archive } = resolveInFolders(owner, folders, input)
+  if (!lstatSync(archive).isFile()) throw new Error('Это не обычный файл.')
+  let target: string
+  if (toInput !== undefined && toInput !== '') {
+    target = resolveInFolders(owner, folders, toInput, true).path
+    if (existsSync(target) || isLink(target)) throw new Error('Папка назначения уже существует: укажите новую.')
+  } else {
+    const stem = basename(archive).replace(archiveSuffix, '') || 'archive'
+    const base = join(dirname(archive), stem === basename(archive) ? stem + '-files' : stem)
+    target = base
+    for (let n = 1; existsSync(target) || isLink(target); n++) {
+      if (n > 50) throw new Error('Не нашлось свободного имени папки: укажите to.')
+      target = `${base}-${n}`
+    }
+    target = resolveInFolders(owner, folders, target, true).path
+  }
+  const parent = dirname(target)
+  if (!existsSync(parent)) mkdirSync(parent, { recursive: true })
+  if (realpathSync(parent) !== parent) throw new Error('Путь изменился во время распаковки.')
+  // Оставляем на диске не меньше 1 ГБ свободного места.
+  const disk = statfsSync(parent)
+  const free = Number(disk.bavail) * Number(disk.bsize) - 1024 * 1024 * 1024
+  const limit = Math.min(maxExtractBytes, free)
+  if (limit < 1024 * 1024) throw new Error('На диске мало места для распаковки.')
+  const report = (files = 0, bytes = 0, skipped = 0, via = '') => `Распаковано${via} в ${target}: файлов ${files}, `
+    + `${(bytes / 1024 / 1024).toFixed(1)} МБ` + (skipped ? `, пропущено записей ${skipped} (ссылки, опасные пути, дубликаты)` : '')
+    + '.\n' + folderList(owner, folders, target, 2)
+  if (!password) {
+    try {
+      const [files, bytes, skipped] = (await runExtract(archive, target, limit)).split(/\s+/).map(Number)
+      return report(files, bytes, skipped)
+    } catch (error) {
+      rmSync(target, { recursive: true, force: true })
+      if (!(error as { fallback?: boolean }).fallback) throw error
+    }
+  }
+  // 7z, rar, iso, cab, xz/bz2, зашифрованные архивы — через 7-Zip в песочнице (file-tools.ts).
+  const { extractWith7z } = await import('./file-tools')
+  const result = await extractWith7z(archive, target, limit, maxExtractFiles, password)
+  return report(result.files, result.bytes, result.skipped, ' (7-Zip)')
+}
+
+/* ---------- Картинки для просмотра моделью (FolderRead) ---------- */
+
+const maxViewBytes = 3_700_000
+const imageTypes: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }
+
+/** Картинка из разрешённой папки для показа модели: тип по содержимому, до 3,7 МБ. Иначе undefined. */
+export function folderImage(owner: FolderOwner, folders: string[], input: unknown): { data: string; mime: string } | undefined {
+  const { path } = resolveInFolders(owner, folders, input)
+  if (!imageTypes[extname(path).slice(1).toLowerCase()]) return undefined
+  const info = lstatSync(path)
+  if (!info.isFile()) throw new Error('Это не обычный файл.')
+  if (info.size > maxViewBytes) {
+    throw new Error('Картинка больше 3,7 МБ: уменьши её через FolderConvert (action: convert, to: jpg, width: 1600).')
+  }
+  const data = readFileSync(path)
+  const head = data.subarray(0, 12)
+  const mime = head.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) ? 'image/png'
+    : head[0] === 0xff && head[1] === 0xd8 ? 'image/jpeg'
+      : head.subarray(0, 4).toString('latin1') === 'GIF8' ? 'image/gif'
+        : head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : ''
+  if (!mime) throw new Error('Содержимое не похоже на png, jpg, gif или webp.')
+  return { data: data.toString('base64'), mime }
+}
+
+/* ---------- Упаковка в архив для скачивания (FolderPack) ---------- */
+
+const packScript = String.raw`
+import sys, os, re, json, zipfile, tarfile
+out, fmt, maxfiles, maxbytes, skip_re, protected = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], json.loads(sys.argv[6])
+sources = sys.argv[7:]
+os.umask(0o022)
+secret = re.compile(skip_re, re.I) if skip_re else None
+state = {'files': 0, 'bytes': 0, 'skipped': 0}
+def fail(m):
+    print(m, file=sys.stderr); sys.exit(2)
+def bad(p):
+    if secret and secret.search(p): return True
+    return any(p == r or p.startswith(r.rstrip('/') + '/') for r in protected)
+items = []
+for src in sources:
+    base = os.path.dirname(src.rstrip('/'))
+    if os.path.islink(src) or bad(src): state['skipped'] += 1; continue
+    if os.path.isfile(src): items.append((src, os.path.relpath(src, base))); continue
+    for root, dirs, files in os.walk(src, followlinks=False):
+        keep = []
+        for d in dirs:
+            full = os.path.join(root, d)
+            if os.path.islink(full) or bad(full): state['skipped'] += 1
+            else: keep.append(d)
+        dirs[:] = keep
+        for f in files:
+            full = os.path.join(root, f)
+            if full == out or os.path.islink(full) or not os.path.isfile(full) or bad(full):
+                state['skipped'] += 1; continue
+            items.append((full, os.path.relpath(full, base)))
+            if len(items) > maxfiles: fail('too-many')
+for full, _ in items:
+    state['bytes'] += os.lstat(full).st_size
+if state['bytes'] > maxbytes: fail('too-big')
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+with os.fdopen(fd, 'wb') as f:
+    if fmt == 'zip':
+        with zipfile.ZipFile(f, 'w', zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=6) as z:
+            for full, arc in items:
+                try: z.write(full, arc); state['files'] += 1
+                except OSError: state['skipped'] += 1
+    else:
+        with tarfile.open(fileobj=f, mode='w:gz', compresslevel=6) as t:
+            for full, arc in items:
+                try: t.add(full, arc, recursive=False); state['files'] += 1
+                except OSError: state['skipped'] += 1
+print(state['files'], state['bytes'], state['skipped'])
+`
+
+/**
+ * Упаковать файлы и папки из разрешённых в zip или tar.gz (тоже внутри разрешённых), например чтобы отдать
+ * пользователю. Ссылки не включаются; у главной учётки пропускаются файлы с ключами и защищённые пути.
+ */
+export async function folderPack(owner: FolderOwner, folders: string[], inputs: unknown[], toInput: unknown): Promise<string> {
+  if (!Array.isArray(inputs) || !inputs.length || inputs.length > 50) throw new Error('Укажи от 1 до 50 путей.')
+  const sources = inputs.map(input => resolveEntry(owner, folders, input))
+  for (const source of sources) lstatSync(source)
+  const raw = cleanInput(toInput)
+  const format = /\.(tar\.gz|tgz)$/i.test(raw) ? 'tgz' : /\.zip$/i.test(raw) ? 'zip' : ''
+  if (!format) throw new Error('Имя архива должно кончаться на .zip, .tar.gz или .tgz.')
+  const { path: target } = resolveInFolders(owner, folders, raw, true)
+  if (existsSync(target) || isLink(target)) throw new Error('Такой файл уже есть: укажи другое имя.')
+  const parent = dirname(target)
+  if (!existsSync(parent)) mkdirSync(parent, { recursive: true })
+  if (realpathSync(parent) !== parent) throw new Error('Путь изменился во время упаковки.')
+  const disk = statfsSync(parent)
+  const limit = Math.min(maxExtractBytes, Number(disk.bavail) * Number(disk.bsize) - 1024 * 1024 * 1024)
+  if (limit < 1024 * 1024) throw new Error('На диске мало места для архива.')
+  const skip = owner.primary ? secretPattern.source : ''
+  const protectedList = owner.primary ? JSON.stringify(protectedRoots) : '[]'
+  const output = await new Promise<string>((done, reject) => {
+    execFile('python3', ['-I', '-c', packScript, target, format, String(maxExtractFiles), String(limit), skip, protectedList, ...sources],
+      { timeout: extractTimeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' } },
+      (error, stdout, stderr) => {
+        if (!error) return done(String(stdout).trim())
+        const code = String(stderr).trim().split('\n').pop() ?? ''
+        rmSync(target, { force: true })
+        if (error.killed) return reject(new Error('упаковка заняла больше 280 секунд'))
+        reject(new Error(code === 'too-many' ? `больше ${maxExtractFiles} файлов`
+          : code === 'too-big' ? `объём больше ${Math.round(limit / 1024 / 1024)} МБ` : 'не удалось упаковать (' + code.slice(0, 200) + ')'))
+      })
+  })
+  const [files, bytes, skipped] = output.split(/\s+/).map(Number)
+  const size = lstatSync(target).size
+  return `Создан архив ${target}: файлов ${files}, исходно ${((bytes ?? 0) / 1024 / 1024).toFixed(1)} МБ, `
+    + `архив ${(size / 1024 / 1024).toFixed(1)} МБ` + (skipped ? `, пропущено ${skipped} (ссылки, ключи, защищённые пути)` : '')
+    + '. Отдать пользователю — FolderShare.'
 }

@@ -221,6 +221,33 @@ step_browser() {
     || { setsid nohup "$CW_ROOT/bin/cw-browser" setup-bg >>"$CW_LOGS/browser-setup.log" 2>&1 </dev/null & }
 }
 
+# Программы для файлов в чате (v0.9.6, FolderExtract/FolderConvert): архивы, документы, PDF, OCR, аудио и видео.
+# Около 1 ГБ — ставятся в фоне, когда обслуживание снимет блокировку. Отказ: файл $CW_ETC/media-tools-disabled.
+MEDIA_PKGS="unzip zip 7zip p7zip-full unar bzip2 lz4 lzip cabextract file uchardet poppler-utils python3-pypdf python3-docx \
+python3-openpyxl python3-pil libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui fonts-dejavu-core pandoc \
+antiword catdoc ffmpeg mediainfo sox libimage-exiftool-perl tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng"
+step_media() {
+  if [ -e "$CW_ETC/media-tools-disabled" ]; then echo "Программы для файлов отключены владельцем ($CW_ETC/media-tools-disabled)."; return 0; fi
+  # Кэш расширений LibreOffice, созданный от root с umask 077, не даёт запускать его от nobody (песочница панели).
+  [ ! -d /var/spool/libreoffice ] || chmod -R go+rX /var/spool/libreoffice 2>/dev/null || true
+  local c missing=0
+  for c in 7z soffice pandoc ffmpeg ffprobe pdftotext pdftoppm tesseract antiword unshare setpriv prlimit; do
+    command -v "$c" >/dev/null || missing=1
+  done
+  [ "$missing" = 0 ] && return 0
+  mkdir -p "$CW_LOGS"
+  local apt="DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600"
+  local cmd="for _ in \$(seq 1 360); do flock -n /run/claude-workspace-maintenance.lock true && break; sleep 5; done
+$apt update -qq || true
+# Ставим только то, что есть в этой ОС (в Ubuntu 22.04 нет 7zip и python3-pypdf — 7z даёт p7zip-full).
+pkgs=''; for p in $MEDIA_PKGS; do apt-cache show \$p >/dev/null 2>&1 && pkgs=\"\$pkgs \$p\"; done
+$apt install -y -qq --no-install-recommends \$pkgs
+chmod -R go+rX /var/spool/libreoffice 2>/dev/null; true"
+  systemd-run --quiet --no-block --collect --unit="cw-media-setup-$(date +%s)" bash -c "$cmd" >/dev/null 2>&1 \
+    || { setsid nohup bash -c "$cmd" >>"$CW_LOGS/media-setup.log" 2>&1 </dev/null & }
+  echo "Программы для файлов ставятся в фоне (около 1 ГБ): journalctl -u 'cw-media-setup-*'."
+}
+
 step_nginx() { # app_dir
   local src=$1
   [ -f "$src/deploy/nginx/proxy.conf" ] || return 0
@@ -255,6 +282,7 @@ post_install() { # app_dir
   run_step fail2ban step_fail2ban
   run_step nginx step_nginx "$src"
   run_step browser step_browser
+  run_step media step_media
   [ -d "$CW_DATA" ] && write_support
   echo "Шаги установки: ${STEPS%,}"
   return 0

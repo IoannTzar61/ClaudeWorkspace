@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { realpathSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
 import { basename } from 'node:path'
 import { createSdkMcpServer, tool, type Options } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod'
@@ -27,9 +27,10 @@ import {
   browserPress, browserScreenshot, browserScroll, browserSwitch, browserTabs, browserText, browserType, cdpAvailable,
 } from './browser-cdp'
 import {
-  addChatFolder, ensureFolder, folderDelete, folderEdit, folderList, folderMove, folderRead, folderWrite, prepareFolder,
-  type FolderOwner,
+  addChatFolder, ensureFolder, folderDelete, folderEdit, folderExtract, folderImage, folderList, folderMove, folderPack, folderRead,
+  folderWrite, prepareFolder, resolveInFolders, type FolderOwner,
 } from './folders'
+import { convertTargets, folderConvert } from './file-tools'
 
 export type ProjectMode = 'read' | 'edit' | 'server' | 'auto' | 'auto-full'
 export const projectModes: ProjectMode[] = ['read', 'edit', 'server', 'auto', 'auto-full']
@@ -101,7 +102,13 @@ const connectorInstruction = ' Если подключены коннектор�
 const skillTool = 'Skill'
 const updateTool = 'PanelUpdate'
 const chatInstruction = 'Обычный чат: команд на сервере здесь нет. Для работы с файлами попроси доступ к папке '
-  + '(RequestFolder), затем используй FolderList/FolderRead/FolderWrite/FolderEdit/FolderMove/FolderDelete. '
+  + '(RequestFolder), затем используй FolderList/FolderRead/FolderWrite/FolderEdit/FolderMove/FolderDelete/FolderExtract/'
+  + 'FolderConvert/FolderPack/FolderShare. '
+  + 'Все файлы, которые прислал пользователь, уже скопированы в его папку uploads/, путь указан в сообщении — '
+  + 'не предлагай режимы «Сервер» или AUTO, работай с ними Folder*: архивы любого формата — FolderExtract; '
+  + 'документы, PDF, таблицы, презентации, картинки, аудио и видео — FolderConvert (text, convert, info, frames); '
+  + 'картинки смотри через FolderRead. Готовый результат отдай пользователю через FolderShare '
+  + '(несколько файлов или папку — сначала FolderPack в zip). '
   + 'Если навык требует Shell, покажи готовый результат текстом.' + webInstruction
 function folderInstruction(access: FolderAccess): string {
   const where = access.owner.primary
@@ -502,12 +509,20 @@ export function projectSdkOptions(mode: ProjectMode | 'chat', callbacks: Project
       path: absPath,
       depth: z.number().int().min(1).max(4).optional(),
     }, ({ path, depth }) => folderRun('FolderList', path, access => folderList(access.owner, access.list(), path, depth)), readOptions),
-    tool('FolderRead', 'Прочитать текстовый файл (до 5 МБ) с номерами строк.', {
+    tool('FolderRead', 'Прочитать текстовый файл (до 5 МБ) с номерами строк. Картинку png/jpg/gif/webp (до 3,7 МБ) '
+      + 'показывает как изображение. Документы, PDF, таблицы — сначала FolderConvert (action: text).', {
       path: absPath,
       offset: z.number().int().min(1).max(1_000_000).optional().describe('Номер первой строки, с 1.'),
       limit: z.number().int().min(1).max(400).optional().describe('Сколько строк, по умолчанию 300.'),
-    }, ({ path, offset, limit }) => folderRun('FolderRead', path,
-      access => folderRead(access.owner, access.list(), path, offset, limit)), readOptions),
+    }, async ({ path, offset, limit }) => {
+      let image: { data: string; mime: string } | undefined
+      const result = await folderRun('FolderRead', path, (access) => {
+        image = folderImage(access.owner, access.list(), path)
+        return image ? '' : folderRead(access.owner, access.list(), path, offset, limit)
+      })
+      if (!image || result.isError) return result
+      return { content: [{ type: 'image' as const, data: image.data, mimeType: image.mime }], isError: false }
+    }, readOptions),
     tool('FolderWrite', 'Создать или полностью перезаписать текстовый файл. Недостающие папки создаются.', {
       path: absPath,
       content: z.string().max(200_000),
@@ -531,6 +546,52 @@ export function projectSdkOptions(mode: ProjectMode | 'chat', callbacks: Project
     }, ({ path, recursive }) => folderRun('FolderDelete', path,
       access => folderDelete(access.owner, access.list(), path, recursive)),
     { annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false } }),
+    tool('FolderExtract', 'Распаковать архив в новую папку внутри разрешённых: zip, 7z, rar/rar5, tar, tar.gz/xz/bz2, gz, xz, '
+      + 'bz2, iso, cab, arj, lzh, wim; также docx/xlsx/pptx/odt (это zip). По умолчанию — рядом с архивом, имя без расширения. '
+      + 'Зашифрованный архив — с password от пользователя. Ссылки и опасные пути пропускаются.', {
+      path: absPath.describe('Абсолютный путь к архиву внутри разрешённой папки.'),
+      to: absPath.optional().describe('Новая папка для распаковки (не должна существовать).'),
+      password: z.string().min(1).max(256).optional().describe('Пароль архива, только если его дал пользователь.'),
+    }, ({ path, to, password }) => folderRun('FolderExtract', path,
+      access => folderExtract(access.owner, access.list(), path, to, password)), editOptions),
+    tool('FolderConvert', 'Документы, PDF, таблицы, презентации, картинки, аудио и видео внутри разрешённых папок. '
+      + 'action: info — тип, метаданные, длительность, кодеки, страницы; text — извлечь текст в .txt (doc/docx/odt/rtf, '
+      + 'xls/xlsx/ods — все листы, ppt/pptx, pdf — со сканами через OCR, epub/fb2/html, картинки — OCR rus+eng); '
+      + 'convert — в формат to (документы ↔ pdf/docx/odt/rtf/html/md/epub, таблицы ↔ xlsx/ods/csv, презентации → pdf/png, '
+      + 'pdf → png/jpg/docx, картинки ↔ png/jpg/webp/pdf, аудио ↔ mp3/wav/ogg/m4a/flac, видео → mp4/webm/mkv/gif, '
+      + 'звук из видео; start/duration — фрагмент, width — уменьшить); frames — кадры из видео в jpg. '
+      + 'Результат кладётся рядом с исходником (или в output) под новым именем, исходник не меняется. '
+      + 'Расшифровки речи нет.', {
+      path: absPath.describe('Исходный файл.'),
+      action: z.enum(['info', 'text', 'convert', 'frames']),
+      to: z.enum(convertTargets).optional().describe('Целевой формат для convert.'),
+      output: absPath.optional().describe('Папка для результата; по умолчанию папка исходника.'),
+      pages: z.string().max(20).optional().describe('Страницы PDF или документа, например 1-20.'),
+      ocr: z.boolean().optional().describe('text для PDF: распознавать страницы как картинки, даже если есть текстовый слой.'),
+      lang: z.enum(['rus+eng', 'rus', 'eng']).optional().describe('Языки OCR, по умолчанию rus+eng.'),
+      start: z.number().min(0).max(360_000).optional().describe('Аудио/видео: начало фрагмента, секунды.'),
+      duration: z.number().min(0.1).max(360_000).optional().describe('Аудио/видео: длительность фрагмента, секунды.'),
+      width: z.number().int().min(16).max(7680).optional().describe('Картинки/видео/кадры: максимальная ширина, px.'),
+      every: z.number().min(0.1).max(36_000).optional().describe('frames: шаг между кадрами, секунды (по умолчанию — равномерно).'),
+      count: z.number().int().min(1).max(100).optional().describe('frames: сколько кадров, по умолчанию 12.'),
+    }, ({ path, ...options }) => folderRun('FolderConvert', options.action + (options.to ? ' → ' + options.to : '') + ': ' + path,
+      access => folderConvert(access.owner, access.list(), path, options)), editOptions),
+    tool('FolderPack', 'Упаковать файлы и папки из разрешённых в архив .zip или .tar.gz (тоже внутри разрешённых) — например, '
+      + 'чтобы отдать пользователю результат через FolderShare. Ссылки не включаются.', {
+      paths: z.array(absPath).min(1).max(50).describe('Файлы и папки для архива.'),
+      to: absPath.describe('Путь нового архива, оканчивается на .zip, .tar.gz или .tgz.'),
+    }, ({ paths, to }) => folderRun('FolderPack', to,
+      access => folderPack(access.owner, access.list(), paths, to)), editOptions),
+    tool('FolderShare', 'Отдать пользователю файл из разрешённой папки: в чате появится карточка для скачивания (до 2 ГБ). '
+      + 'Папку или несколько файлов сначала упакуй FolderPack.', {
+      path: absPath.describe('Файл внутри разрешённой папки.'),
+      name: z.string().min(1).max(120).optional().describe('Имя файла для пользователя, если нужно другое.'),
+    }, ({ path, name }) => folderRun('FolderShare', name || path, (access) => {
+      if (!callbacks.shareFile) throw new Error('Отдача файлов в этом чате недоступна.')
+      const { path: file } = resolveInFolders(access.owner, access.list(), path)
+      if (!lstatSync(file).isFile()) throw new Error('Это не обычный файл. Папку сначала упакуй FolderPack.')
+      return callbacks.shareFile(file, name)
+    }), editOptions),
   ]
 
   async function panelUpdate(action: 'check' | 'apply') {

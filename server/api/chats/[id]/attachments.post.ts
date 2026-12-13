@@ -1,35 +1,27 @@
 import { createError, defineEventHandler, getRequestHeader, getRouterParam } from 'h3'
 import { assertSameOrigin, requireUser } from '../../../utils/auth'
 import { findChat } from '../../../utils/chats'
-import { maxUploadBytes, saveUpload } from '../../../utils/attachments'
+import { receiveUpload } from '../../../utils/attachments'
 
 // Файл приходит «сырым» телом запроса, имя — в заголовке X-File-Name (encodeURIComponent).
+// С v0.9.6 тело пишется на диск потоком (до 2 ГБ), а не собирается в памяти.
 export default defineEventHandler(async (event) => {
   assertSameOrigin(event)
   const { user } = requireUser(event)
   const chat = findChat(user.id, getRouterParam(event, 'id'))
   const declared = Number(getRequestHeader(event, 'content-length'))
-  if (!Number.isFinite(declared) || declared > maxUploadBytes) {
-    throw createError({ statusCode: 413, message: 'Файл больше 25 МБ.' })
-  }
   let name = ''
   try {
     name = decodeURIComponent(getRequestHeader(event, 'x-file-name') ?? '')
   } catch {
     throw createError({ statusCode: 400, message: 'Некорректное имя файла.' })
   }
-
   const request = event.node.req
-  const chunks: Buffer[] = []
-  let bytes = 0
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    bytes += buffer.length
-    if (bytes > maxUploadBytes) {
-      request.resume()
-      throw createError({ statusCode: 413, message: 'Файл больше 25 МБ.' })
-    }
-    chunks.push(buffer)
+  try {
+    return { attachment: await receiveUpload(chat.id, name, declared, request.iterator({ destroyOnReturn: false })) }
+  } catch (error) {
+    // Остаток тела дочитываем вхолостую, чтобы клиент получил ответ с ошибкой, а не обрыв.
+    request.resume()
+    throw error
   }
-  return { attachment: saveUpload(chat.id, name, Buffer.concat(chunks, bytes)) }
 })

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readFileSync, readSync,
-  realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync,
+  realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { createError } from 'h3'
@@ -11,9 +11,10 @@ import { getDatabase } from './database'
 const stateRoot = process.env.STATE_DIRECTORY?.split(':')[0] || '/var/lib/claude-workspace'
 export const uploadsRoot = join(stateRoot, 'uploads')
 export const outboxRoot = join(stateRoot, 'outbox')
-export const maxUploadBytes = 25 * 1024 * 1024
-const maxShareBytes = 200 * 1024 * 1024
-const maxOutboxBytes = 5 * 1024 * 1024 * 1024
+// v0.9.6: файл в чат — до 2 ГБ (пишется на диск потоком), отдать пользователю — до 2 ГБ.
+export const maxUploadBytes = 2 * 1024 * 1024 * 1024
+const maxShareBytes = 2 * 1024 * 1024 * 1024
+const maxOutboxBytes = 20 * 1024 * 1024 * 1024
 const maxPendingPerChat = 20
 export const maxAttachmentsPerMessage = 10
 const retentionMs = 30 * 24 * 3600 * 1000
@@ -154,9 +155,13 @@ function insertRow(row: AttachmentRow) {
 
 // ---------- Загрузка от пользователя ----------
 
-const maxUploadsPerUser = 2 * 1024 * 1024 * 1024
+const maxUploadsPerUser = 20 * 1024 * 1024 * 1024
 const maxPendingPerUser = 60
-const minFreeDisk = 1024 * 1024 * 1024
+const minFreeDisk = 2 * 1024 * 1024 * 1024
+
+function existsDir(path: string) {
+  return Boolean(lstatSync(path, { throwIfNoEntry: false })?.isDirectory())
+}
 
 /** Квота на учётку (по всем её чатам) и запас свободного места на диске. */
 function checkUploadQuota(chatId: string, size: number) {
@@ -169,7 +174,7 @@ function checkUploadQuota(chatId: string, size: number) {
     throw createError({ statusCode: 429, message: 'Слишком много неотправленных файлов.' })
   }
   if (Number(used.total) + size > maxUploadsPerUser) {
-    throw createError({ statusCode: 413, message: 'Закончилось место под ваши файлы (2 ГБ). Удалите старые чаты с файлами.' })
+    throw createError({ statusCode: 413, message: 'Закончилось место под ваши файлы (20 ГБ). Удалите старые чаты с файлами.' })
   }
   const disk = statfsSync(chatDirectory(uploadsRoot, chatId))
   if (disk.bavail * disk.bsize - size < minFreeDisk) {
@@ -181,7 +186,7 @@ function checkUploadQuota(chatId: string, size: number) {
 export function saveUpload(chatId: string, nameInput: unknown, data: Buffer): Attachment {
   cleanupAttachments()
   if (!data.length) throw createError({ statusCode: 400, message: 'Файл пустой.' })
-  if (data.length > maxUploadBytes) throw createError({ statusCode: 413, message: 'Файл больше 25 МБ.' })
+  if (data.length > maxUploadBytes) throw createError({ statusCode: 413, message: 'Файл больше 2 ГБ.' })
   const pending = getDatabase().prepare(
     "SELECT count(*) AS n FROM attachments WHERE chat_id = ? AND message_id IS NULL AND direction = 'in'",
   ).get(chatId) as { n: number }
@@ -199,6 +204,59 @@ export function saveUpload(chatId: string, nameInput: unknown, data: Buffer): At
   const row: AttachmentRow = {
     id, chat_id: chatId, message_id: null, direction: 'in', name, mime: sniffMime(data.subarray(0, 4096), name),
     size: data.length, path, created_at: new Date().toISOString(),
+  }
+  insertRow(row)
+  return publicAttachment(row)
+}
+
+/**
+ * Принимает файл потоком прямо на диск (до 2 ГБ, без буфера в памяти). declared — Content-Length:
+ * квота и место проверяются до записи, фактический размер — по ходу.
+ */
+export async function receiveUpload(chatId: string, nameInput: unknown, declared: number,
+  body: AsyncIterable<Buffer | string>): Promise<Attachment> {
+  cleanupAttachments()
+  if (!Number.isFinite(declared) || declared <= 0) throw createError({ statusCode: 411, message: 'Нужен размер файла.' })
+  if (declared > maxUploadBytes) throw createError({ statusCode: 413, message: 'Файл больше 2 ГБ.' })
+  const pending = getDatabase().prepare(
+    "SELECT count(*) AS n FROM attachments WHERE chat_id = ? AND message_id IS NULL AND direction = 'in'",
+  ).get(chatId) as { n: number }
+  if (pending.n >= maxPendingPerChat) {
+    throw createError({ statusCode: 429, message: 'Слишком много неотправленных файлов в этом чате.' })
+  }
+  checkUploadQuota(chatId, declared)
+  const name = safeFileName(nameInput)
+  const id = randomUUID()
+  const directory = chatDirectory(uploadsRoot, chatId)
+  const path = storedPath(directory, id, name)
+  const temporary = join(directory, '.' + id + '.part')
+  const fd = openSync(temporary, 'wx', 0o600)
+  const head = Buffer.alloc(4096)
+  let headLength = 0
+  let bytes = 0
+  try {
+    for await (const chunk of body) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      bytes += buffer.length
+      if (bytes > declared || bytes > maxUploadBytes) throw createError({ statusCode: 413, message: 'Файл больше заявленного размера.' })
+      if (headLength < head.length) headLength += buffer.copy(head, headLength, 0, Math.min(buffer.length, head.length - headLength))
+      let written = 0
+      while (written < buffer.length) written += writeSync(fd, buffer, written, buffer.length - written)
+    }
+    closeSync(fd)
+  } catch (error) {
+    try { closeSync(fd) } catch { /* уже закрыт */ }
+    rmSync(temporary, { force: true })
+    throw error
+  }
+  if (!bytes) {
+    rmSync(temporary, { force: true })
+    throw createError({ statusCode: 400, message: 'Файл пустой.' })
+  }
+  renameSync(temporary, path)
+  const row: AttachmentRow = {
+    id, chat_id: chatId, message_id: null, direction: 'in', name, mime: sniffMime(head.subarray(0, headLength), name),
+    size: bytes, path, created_at: new Date().toISOString(),
   }
   insertRow(row)
   return publicAttachment(row)
@@ -249,12 +307,14 @@ export function shareServerFile(chatId: string, sourceInput: string, nameInput?:
   if (/^\/(proc|sys|dev)\//.test(source + '/')) throw new Error('Этот путь нельзя отдать как файл.')
   const info = statSync(source)
   if (!info.isFile()) throw new Error('Это не обычный файл. Папку сначала упакуй в zip или tar.gz.')
-  if (info.size > maxShareBytes) throw new Error('Файл больше 200 МБ.')
+  if (info.size > maxShareBytes) throw new Error('Файл больше 2 ГБ: разбей его или отдай частями.')
   const outboxTotal = (getDatabase().prepare("SELECT coalesce(sum(size), 0) AS total FROM attachments WHERE direction = 'out' AND path != ''")
     .get() as { total: number }).total
   if (Number(outboxTotal) + info.size > maxOutboxBytes) {
-    throw new Error('Место под отданные файлы закончилось (лимит 5 ГБ). Удалите старые чаты с файлами.')
+    throw new Error('Место под отданные файлы закончилось (лимит 20 ГБ). Удалите старые чаты с файлами.')
   }
+  const disk = statfsSync(existsDir(outboxRoot) ? outboxRoot : stateRoot)
+  if (Number(disk.bavail) * Number(disk.bsize) - info.size < minFreeDisk) throw new Error('На сервере мало свободного места.')
   const name = safeFileName(nameInput || basename(source))
   const id = randomUUID()
   const path = storedPath(chatDirectory(outboxRoot, chatId), id, name)
@@ -364,13 +424,24 @@ function formatSize(bytes: number) {
  * Картинки и PDF идут в модель блоками, текст — прямо в сообщение, остальное — путём
  * на сервере (с ним Claude работает инструментами в режимах с командами).
  */
-export function attachmentsForModel(rows: AttachmentRow[], serverAccess: boolean): { blocks: ModelBlock[]; note: string } {
+export function attachmentsForModel(
+  rows: AttachmentRow[],
+  serverAccess: boolean,
+  /** Без доступа к серверу (обычные учётки, v0.9.6): копирует файл в область пользователя и возвращает путь. */
+  place?: (row: AttachmentRow) => string | undefined,
+): { blocks: ModelBlock[]; note: string } {
   const blocks: ModelBlock[] = []
   const lines: string[] = []
   let inline = 0
   for (const row of rows) {
     const kind = kindOf(row.mime, row.name)
-    const where = serverAccess ? '; путь на сервере: ' + row.path : ''
+    // Без доступа к серверу копию в папку пользователя получает каждый файл: картинку, PDF и текст тоже
+    // можно конвертировать, распознать, править и отдать обратно инструментами Folder*.
+    let copy: string | undefined
+    if (!serverAccess && place) {
+      try { copy = place(row) } catch { copy = undefined }
+    }
+    const where = serverAccess ? '; путь на сервере: ' + row.path : copy ? '; копия для работы инструментами: ' + copy : ''
     const label = `«${row.name}» (${formatSize(row.size)})`
     const fits = inline + row.size <= maxInlineTotalBytes
     if (kind === 'image' && row.size <= maxImageBytes && fits) {
@@ -393,8 +464,14 @@ export function attachmentsForModel(rows: AttachmentRow[], serverAccess: boolean
     } else if (serverAccess) {
       lines.push(`- файл ${label}${where}. Открой его инструментами сервера.`)
     } else {
-      lines.push(`- файл ${label}: в этом режиме нет доступа к файлам сервера. `
-        + 'Если нужно содержимое, предложи пользователю режим «Сервер» или AUTO.')
+      if (copy) {
+        lines.push(`- файл ${label}: скопирован в ${copy} (папка уже разрешена в этом чате). `
+          + 'Архив распакуй FolderExtract; документ, таблицу, презентацию, PDF, аудио или видео открой FolderConvert '
+          + '(action: text — текст, info — сведения, convert — другой формат).')
+      } else {
+        lines.push(`- файл ${label}: не удалось положить его в папку пользователя. `
+          + 'Попроси доступ к папке через RequestFolder или попроси прислать файл в виде текста, PDF или картинки.')
+      }
     }
   }
   return {
