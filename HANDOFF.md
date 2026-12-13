@@ -198,3 +198,18 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Не проверено вживую: открыть агента, новый чат агента, изменить/копировать/удалить, основной чат, раскрытие чатов агента.
 - **Следующий шаг:** область чата и поле ввода (~26 КБ, самая связанная часть) — вероятно в два шага
   (лента сообщений `ChatMessages.vue`, затем поле ввода `ChatComposer.vue`); затем шаг f (стили).
+
+## 2026-12-13 — п. 1.2e (e7): лента сообщений вынесена в components/ChatMessages.vue (в черновике, не выпущено)
+- `app/components/ChatMessages.vue` (~6 КБ): весь `div.message-stack` — история, «Вы» идущего ответа, «Действия Claude»
+  с подтверждениями, ответ Claude с индикатором. Разметка дословная, кроме имён (скрипт сверил построчно).
+  Props: messages, outgoing (=activeOutgoing), showUser, run (=activeProjectRun), cloud, copied (=copyLabel).
+  События: copy → copyMessage, approve(approval, allow, scope?) → respondToApproval, cloud-save → openCloud.
+- `div.thread` (ref, прокрутка, onThreadClick), приветствие и загрузка остались в app.vue — автопрокрутка не менялась.
+- `app/utils/messages.ts`: типы Attachment, Message, ToolStep, DiagnosticApproval, ApprovalScope, PendingApproval,
+  ProjectRun, OutgoingView; `markdown` (с кэшем), `projectToolLabels`, `approvalTitle` — перенесены из app.vue без изменений.
+- app.vue: 110 → 103 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e7.py` (--check).
+- Откат: `cp /root/cw-097-work/app.vue.step-e7 …/project-draft/app/app.vue`, удалить ChatMessages.vue и utils/messages.ts.
+- Не проверено вживую: история с Markdown, «Скопировать», вложения и «☁ В облако», шаги «Действия Claude»,
+  кнопки подтверждения (один раз / до конца ответа / всегда / отклонить), индикатор «Готовит ответ…».
+- **Следующий шаг:** поле ввода `ChatComposer.vue` (div.composer-container: вложения, тулбар, режим/модель/глубина,
+  подсказки `/`), затем шаг f (стили по компонентам, уберёт PLUGIN_TIMINGS).
