@@ -166,3 +166,21 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   группы, свёртывание групп и меню (Ctrl+B), положение меню «⋯» у нижних строк.
 - **Следующий шаг (e5b):** разметка боковой панели (строки ~2000–2220 app.vue, ~13 КБ) и агенты (`useAgents`)
   → `ChatSidebar.vue`.
+
+## 2026-12-13 — п. 1.2e (e5b): разметка левого меню вынесена в components/ChatSidebar.vue (в черновике, не выпущено)
+- `app/components/ChatSidebar.vue` (17 КБ): весь `<aside id="chat-sidebar">` — шапка, «Новый чат»/«Новая группа», поиск,
+  агенты, список чатов с группами и меню «⋯», значок обновления, нижняя панель (браузер, настройки, выход).
+  Разметка перенесена дословно (сдвиг отступа). Оверлей и `div.workspace` остались в app.vue.
+- Связь: один prop `ctx: SidebarContext` (`utils/sidebar.ts`) = `...chatList` (результат useChatList) + 37 ref/функций
+  app.vue (`sidebarCtx` в конце скрипта app.vue). Компонент разбирает ctx в setup → шаблон с теми же именами;
+  проверено компилятором: присваивания в шаблоне (chatMenu=, dropTarget=, agentsOpen=, v-model searchQuery) идут в `.value`.
+- `utils/chat.ts`: типы Chat, ChatSettings, ServerLockInfo, RunInfo (перенесены из app.vue без изменений).
+- В app.vue из useChatList разбираются только toggleSidebar (Ctrl+B), searchQuery, closeChatMenu. Логика агентов
+  (agents, openAgent, makeMainChat…) осталась в app.vue — кандидат в `composables/useAgents.ts`.
+- app.vue: 131 → 115 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e5.py` (--check).
+- Откат: `cp /root/cw-097-work/app.vue.step-e5 …/project-draft/app/app.vue`, удалить ChatSidebar.vue, utils/chat.ts,
+  utils/sidebar.ts.
+- Не проверено вживую: всё левое меню — поиск, агенты (открыть/новый чат/изменить/копировать/удалить/основной чат),
+  группы, меню «⋯», перетаскивание, Ctrl+B, мобильное меню (оверлей), значок обновления, браузер/настройки/выход.
+- **Следующий шаг:** `composables/useAgents.ts` (~5 КБ) и область чата/поле ввода (~26 КБ, самая связанная часть),
+  затем шаг f (стили по компонентам, уберёт PLUGIN_TIMINGS).
