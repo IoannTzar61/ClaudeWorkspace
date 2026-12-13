@@ -108,3 +108,16 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Проверено: сборка, typecheck 0, тесты 37/37 (параллельно, дважды). Не проверено: живая панель и реальный API.
 - **Следующий шаг: 5.5** (сжатие крупных вложений сделано в 5.3 — остаётся только PDF) или возврат к 1.2d «Доступ».
   5.4 (инструкция агенту) частично сделана в chatInstruction; для режимов Shell/AUTO картинки читает встроенный Read SDK.
+
+## 2026-12-13 — п. 1.2e: вкладка «Подключение» вынесена (в черновике, не выпущено)
+- `app/components/ConnectionSettings.vue` (17,5 КБ): способ подключения, API-ключ, ProviderSettings, терминал входа
+  в Claude Code. Состояние живёт в компоненте. Экспорт: `open()`, `clear()`, `saving`. События: `status`, `expired`.
+- `app.vue`: `onConnectionStatus` обновляет `assistant` и список моделей; `connectionVersion` в `loadWorkspace`
+  заменён на `assistantVersion` (растёт при каждом новом статусе из вкладки).
+  Вместо проверки «окно открыто» после входа — `formEpoch` в компоненте (растёт в `clear()`).
+- `app/utils/connection.ts`: AssistantStatus, ProviderConfig (было ProviderSettings — совпадало с именем компонента),
+  ConnectionMode, ConnectionStatus, TerminalEvent.
+- app.vue: 180 → 163 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт: `/root/cw-097-work/step-e2.py`.
+- Откат: `cp /root/cw-097-work/app.vue.step-e1 …/project-draft/app/app.vue`, удалить ConnectionSettings.vue и utils/connection.ts.
+- Не проверено вживую: вход по подписке через терминал, смена аккаунта, сохранение ключа/сервиса, статус в шапке.
+- **Следующий шаг:** окна агентов и имени (`AgentDialog.vue`, `NameDialog.vue`, ~15 КБ), затем `useSlash`, боковая панель.
