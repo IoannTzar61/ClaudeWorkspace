@@ -31,5 +31,5 @@
 ```
 git -C /root/cw-repo log --oneline -5; cat /opt/claude-workspace/app/VERSION
 grep '"version"' /var/lib/claude-workspace/project-draft/package.json
-systemctl is-active claude-workspace nginx fail2ban
+systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 ```
