@@ -56,6 +56,14 @@ d/access → `components/AccessSettings.vue` (18 КБ, состояние вну
      Итог тестов: `... 2>&1 | tail -9` (строки «ℹ pass N»).
      Осталось: access (самая крупная);
   e) общее состояние (currentUser, тосты, confirm) — в `app/composables/`.
+     ГОТОВО e1: окно подтверждения → `components/ConfirmDialog.vue` (open(state)/close() через ref,
+     событие expired). Вместо workspaceVersion — свой счётчик epoch, растёт в close() (его зовёт
+     clearWorkspace). Тип ConfirmState → `app/utils/confirm.ts`. В app.vue осталась openConfirm в 1 строку,
+     вызовы (чаты, группы, агенты, облако, «Доступ») не менялись. app.vue 182→180 КБ.
+     Копия до шага: app.vue.step-d5, скрипт: /root/cw-097-work/step-e1.py.
+     ДАЛЬШЕ (по весу): вкладка «Подключение» + терминал входа (~24 КБ) → ConnectionSettings.vue;
+     окна «Переименовать»/«Новая группа» и агенты (~11 КБ) → AgentDialog.vue, NameDialog.vue;
+     боковая панель (~16 КБ шаблона) → ChatSidebar.vue; slash-команды (~11 КБ) → composables/useSlash.ts.
   f) BrowserWindow пока подключает весь app-scoped.css (дубль ~3 КБ gzip) — после c/d разнести
      стили по компонентам, общие `connection-*` оставить в одном файле.
 Цель: каждый файл < 60 КБ.
