@@ -18,6 +18,14 @@
 
 ## Следующий шаг
 1.2 — разбить `app/app.vue` (274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
+Замер app.vue: script 149 КБ (стр. 1–3298), template 111 КБ (3300–5011), scoped CSS 14,5 КБ.
+Порядок (после каждого шага — сборка в копии и сравнение поведения):
+  a) scoped CSS → `app/assets/app-scoped.css` (`<style scoped src>`), −14,5 КБ;
+  b) окно браузера → `components/BrowserWindow.vue` (script 3132–3298 + его dialog);
+  c) облака → `components/CloudSettings.vue` (script 2448–2728 + секция settings-panel-cloud);
+  d) остальные вкладки настроек (usage, server, updates, look, access) — по одной;
+  e) общее состояние (currentUser, тосты, confirm) — в `app/composables/`.
+Цель: каждый файл < 60 КБ.
 Затем 1.4, потом 3.1 DeepSeek (ключ у владельца, вводится в настройках панели, не в чат).
 
 ## Правила работы (уроки 0.9.4)
