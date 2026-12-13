@@ -250,3 +250,22 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   подсказки `/`, «Действия Claude» с подтверждениями, телефонная ширина.
 - **Следующий шаг:** вынести из скрипта app.vue `useSend` (отправка/поток ответа), `useUploads`, `CloudDialog.vue`,
   чтобы app.vue стал < 60 КБ.
+
+## 2026-12-13 — п. 1.2e (e9): отправка и поток ответа вынесены в composables/useSend.ts (в черновике, не выпущено)
+- `app/composables/useSend.ts` (~22 КБ): sendMessage, stopReply, readReply, replyHandler, respondToApproval,
+  ответы в фоне (runOf, trackRuns, pollRuns, attachToRun, sendToBackground, уведомления). Код дословный, кроме
+  `workspaceVersion`/`chatTitleVersion` → `()` (передаются функциями, как в useChatList).
+- Внутрь ушли `streamController`, `stopRequested`, `runsPoll`, `stoppedText`, `stopBusy`. Вместо прямой работы с ними
+  clearWorkspace вызывает `resetSend()` (abort + остановка опроса), onBeforeUnmount — `abortStream()`.
+- Общие данные (outgoing, projectRun, serverRuns, backgroundBusy, serverLock…) остались в app.vue, передаются
+  объектом SendContext. Типы Outgoing, TurnUsage, ChatListResponse, ReplyEvent/StreamEvent — в useSend.ts.
+- Круг useSlash ↔ useSend разорван ленивой обёрткой: useSlash получает `stopReply: () => stopReply()`;
+  useSend вызывается сразу после useSlash. replaceChatList/selectChat/chatIsBusy/clearWorkspace зовут функции из
+  useSend только во время работы (не при инициализации) — проверено.
+- app.vue: 100,6 → 84 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e9.py` (--check).
+- Откат: `cp /root/cw-097-work/app.vue.step-e9 …/project-draft/app/app.vue`, удалить composables/useSend.ts.
+- Не проверено вживую: отправка и поток, «Стоп» (штатно и по таймауту 5 с), «В фон» и уведомление по окончании,
+  переподключение к идущему ответу после перезагрузки, подтверждения (4 кнопки), возврат текста и файлов в поле,
+  если сервер не принял сообщение, выход из учётки во время ответа.
+- **Следующий шаг:** `useUploads` (вложения: pendingList, prepareImage, uploadPending, addFiles, drag&drop, ~8 КБ),
+  затем `CloudDialog.vue` (~7 КБ) — после них app.vue < 70 КБ; дальше настройки чата/сессия, чтобы < 60 КБ.
