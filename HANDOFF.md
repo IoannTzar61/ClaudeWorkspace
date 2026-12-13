@@ -213,3 +213,21 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   кнопки подтверждения (один раз / до конца ответа / всегда / отклонить), индикатор «Готовит ответ…».
 - **Следующий шаг:** поле ввода `ChatComposer.vue` (div.composer-container: вложения, тулбар, режим/модель/глубина,
   подсказки `/`), затем шаг f (стили по компонентам, уберёт PLUGIN_TIMINGS).
+
+## 2026-12-13 — п. 1.2e (e8): поле ввода вынесено в components/ChatComposer.vue (в черновике, не выпущено)
+- `app/components/ChatComposer.vue` (~8,8 КБ): весь `div.composer-container` — заметка команды, подсказки `/`,
+  вложения, textarea, 📎/☁, режим/модель/глубина, «В фон»/«Стоп»/«Отправить», строка подсказок и счётчик.
+  Разметка дословная (сдвинут отступ), `v-if="activeId"` остался на `<ChatComposer>` в app.vue.
+- Контекст `ComposerContext` (42 имени, как SidebarContext): ссылки общие с app.vue. Компилятором проверено:
+  `ref="composer"`/`ref="fileInput"` → `ref_key + ref: <общая ссылка>`; v-model draft/projectMode/selectedModel/
+  selectedEffort и `commandNotice = ''` пишут в `.value`.
+- `app/utils/composer.ts`: ComposerContext и перенесённые без изменений типы PendingFile, ProjectMode, CloudPurpose.
+- app.vue: 103 → 95,5 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e8.py` (--check;
+  сверяет, что все имена разметки учтены).
+- Откат: `cp /root/cw-097-work/app.vue.step-e8 …/project-draft/app/app.vue`, удалить ChatComposer.vue и utils/composer.ts.
+- Не проверено вживую: отправка (Enter/кнопка), Shift+Enter, подсказки `/` (стрелки/Tab/Enter, клик), вставка скриншота,
+  📎 и ☁, удаление вложения, смена режима/модели/глубины (запоминание), «В фон», «Стоп», «Перейти к подтверждению»,
+  счётчик символов, фокус в поле после смены чата.
+- **Следующий шаг:** шаг e завершён по крупным кускам. Дальше — шаг f (стили по компонентам: убрать общий
+  app-scoped.css из каждого компонента, уберёт PLUGIN_TIMINGS). Оставшийся скрипт app.vue (~75 КБ: отправка/поток
+  ответа, загрузка файлов, облако, настройки чата) — кандидаты `useSend`, `useUploads`, `CloudDialog.vue`.
