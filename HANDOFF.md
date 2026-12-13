@@ -149,3 +149,20 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Откат: `cp /root/cw-097-work/app.vue.step-e3 …/project-draft/app/app.vue`, удалить `app/composables/useSlash.ts`.
 - Не проверено вживую: /help, /model, /effort, /mode, /stop, /connectors, /folders, /version, навыки, Tab/Enter/стрелки.
 - **Следующий шаг:** боковая панель `ChatSidebar.vue` (~30 КБ: чаты, группы, агенты, меню, перетаскивание).
+
+## 2026-12-13 — п. 1.2e: логика списка чатов вынесена в composables/useChatList.ts (в черновике, не выпущено)
+- `app/composables/useChatList.ts` (13,5 КБ): разделы (`chatSections`, `pinnedSection`), поиск по чатам, меню «⋯»
+  (`toggleChatMenu`, `closeChatMenu`, позиционирование), закрепление, `moveChatTo`, группы (`openNameDialog`,
+  `saveGroupName`, `askDeleteGroup`), перетаскивание (`dragChatId`, `dropTarget`, on*Drag*), `toggleSidebar`,
+  `onSidebarScroll`. Код перенесён скриптом без изменений, кроме `workspaceVersion` → `workspaceVersion()`.
+- Общие данные остаются в app.vue и передаются контекстом `ChatListContext`: chats, groups, collapsedGroups,
+  chatMenu, sidebarOpen, sidebarCollapsed, error, nameDialog, `workspaceVersion: () => workspaceVersion`,
+  expireSession, openConfirm. Composable обобщённый (`C extends ListChat`), в app.vue C = Chat.
+- Типы ChatGroup, ChatMenu, GroupNameState, ChatSection теперь в useChatList.ts. В app.vue остались askDeleteChat,
+  chatIsBusy и агенты. Шаблон app.vue не менялся.
+- app.vue: 141 → 131 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e4.py` (--check).
+- Откат: `cp /root/cw-097-work/app.vue.step-e4 …/project-draft/app/app.vue`, удалить `app/composables/useChatList.ts`.
+- Не проверено вживую: поиск, закрепление, перенос в группу (меню и перетаскиванием), новая/переименование/удаление
+  группы, свёртывание групп и меню (Ctrl+B), положение меню «⋯» у нижних строк.
+- **Следующий шаг (e5b):** разметка боковой панели (строки ~2000–2220 app.vue, ~13 КБ) и агенты (`useAgents`)
+  → `ChatSidebar.vue`.
