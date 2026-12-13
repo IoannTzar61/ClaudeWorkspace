@@ -4,6 +4,7 @@ import { getDatabase } from './database'
 import { chatAttachments, removeChatFiles, type Attachment } from './attachments'
 import { resetChatFolders } from './folders'
 import { allModes, allModels, effortLevels, type AccessMode, type AccessModel, type EffortLevel } from './users'
+import { isProviderModelChoice } from './provider-models'
 
 interface Chat {
   id: string
@@ -22,7 +23,8 @@ interface Chat {
 
 interface ChatSettings {
   mode: AccessMode
-  model: AccessModel | ''
+  /** '' — по умолчанию, алиас Claude или m:<id> — модель совместимого сервиса. */
+  model: AccessModel | `m:${string}` | ''
   effort: EffortLevel
 }
 
@@ -60,7 +62,7 @@ function publicChat(row: ChatRow): Chat {
     id: row.id, title: row.title, updatedAt: row.updated_at, groupId: row.group_id ?? null,
     serverAccess: row.server_access === 1, agentId: row.agent_id ?? null, pinned: row.pinned === 1,
     settings: row.pref_mode
-      ? { mode: row.pref_mode as AccessMode, model: (row.pref_model ?? '') as AccessModel | '', effort: (row.pref_effort ?? 'low') as EffortLevel }
+      ? { mode: row.pref_mode as AccessMode, model: (row.pref_model ?? '') as ChatSettings['model'], effort: (row.pref_effort ?? 'low') as EffortLevel }
       : null,
   }
 }
@@ -84,9 +86,10 @@ export function pinChat(userId: string, id: string | undefined, input: unknown):
 export function saveChatSettings(userId: string, id: string | undefined, input: unknown): Chat {
   const record = input && typeof input === 'object' ? input as Record<string, unknown> : {}
   const mode = record.mode as AccessMode
-  const model = record.model as AccessModel | ''
+  const model = record.model as ChatSettings['model']
   const effort = record.effort as EffortLevel
-  if (!allModes.includes(mode) || (model !== '' && !allModels.includes(model)) || !effortLevels.includes(effort)) {
+  const knownModel = model === '' || allModels.includes(model as AccessModel) || isProviderModelChoice(model)
+  if (!allModes.includes(mode) || !knownModel || !effortLevels.includes(effort)) {
     throw createError({ statusCode: 400, message: 'Неизвестные настройки чата.' })
   }
   const row = getDatabase().prepare(`UPDATE chats SET pref_mode = ?, pref_model = ?, pref_effort = ? WHERE id = ? AND user_id = ? RETURNING ${chatColumns}`)

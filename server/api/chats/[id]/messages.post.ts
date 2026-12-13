@@ -3,7 +3,7 @@ import { assertSameOrigin, readWorkspaceJson, requireUser } from '../../../utils
 import {
   AssistantLimitError,
   effortChoices,
-  modelChoices,
+  isModelChoice,
   prepareAssistant,
   type ConversationLine,
   type EffortChoice,
@@ -58,7 +58,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, message: 'Выберите режим работы с проектом.' })
   }
   const requestedModel = record.model as ModelChoice | undefined
-  if (requestedModel !== undefined && !modelChoices.includes(requestedModel)) {
+  if (requestedModel !== undefined && !isModelChoice(requestedModel)) {
     throw createError({ statusCode: 400, message: 'Неизвестная модель.' })
   }
   const effort = record.effort as EffortChoice | undefined

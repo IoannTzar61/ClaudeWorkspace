@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { createError } from 'h3'
 import { getDatabase, primaryAdminId } from './database'
 import { allModes, allModels, effortLevels, isServerMode, type AccessMode, type AccessModel, type EffortLevel, type User } from './users'
+import { isProviderModelChoice } from './provider-models'
 
 /**
  * Агенты — сохранённые пресеты: инструкция + режим + модель + глубина.
@@ -15,8 +16,8 @@ export type Agent = {
   description: string
   instructions: string
   mode: AccessMode
-  /** '' — модель по умолчанию. */
-  model: AccessModel | ''
+  /** '' — модель по умолчанию, m:<id> — модель совместимого сервиса. */
+  model: AccessModel | `m:${string}` | ''
   effort: EffortLevel
   /** Основной чат: открывается кликом по агенту. */
   mainChatId: string | null
@@ -40,7 +41,8 @@ function publicAgent(row: AgentRow): Agent {
     description: row.description,
     instructions: row.instructions,
     mode: (allModes as readonly string[]).includes(row.mode) ? row.mode as AccessMode : 'chat',
-    model: (allModels as readonly string[]).includes(row.model) ? row.model as AccessModel : '',
+    model: (allModels as readonly string[]).includes(row.model) ? row.model as AccessModel
+      : isProviderModelChoice(row.model) ? row.model as `m:${string}` : '',
     effort: (effortLevels as readonly string[]).includes(row.effort) ? row.effort as EffortLevel : 'low',
     mainChatId: row.main_chat_id ?? null,
     createdAt: row.created_at,
@@ -67,9 +69,13 @@ function validate(user: User, input: Record<string, unknown>, base?: Agent) {
     throw createError({ statusCode: 403, message: 'Агенты с доступом к серверу может создавать только главная учётная запись.' })
   }
   if (!user.permissions.modes.includes(mode)) throw createError({ statusCode: 403, message: 'Этот режим недоступен для вашей учётной записи.' })
-  const model = (input.model ?? base?.model ?? '') as AccessModel | ''
-  if (model !== '' && !allModels.includes(model)) throw createError({ statusCode: 400, message: 'Неизвестная модель.' })
-  if (model !== '' && !user.permissions.models.includes(model)) throw createError({ statusCode: 403, message: 'Эта модель недоступна для вашей учётной записи.' })
+  const model = (input.model ?? base?.model ?? '') as Agent['model']
+  const providerModel = isProviderModelChoice(model)
+  if (model !== '' && !providerModel && !allModels.includes(model as AccessModel)) throw createError({ statusCode: 400, message: 'Неизвестная модель.' })
+  if (providerModel && user.permissions.models.length < allModels.length) {
+    throw createError({ statusCode: 403, message: 'Модели внешнего сервиса доступны только учёткам, которым разрешены все модели.' })
+  }
+  if (model !== '' && !providerModel && !user.permissions.models.includes(model as AccessModel)) throw createError({ statusCode: 403, message: 'Эта модель недоступна для вашей учётной записи.' })
   if (model === '' && user.permissions.models.length < allModels.length) {
     throw createError({ statusCode: 403, message: 'Выберите конкретную модель: «авто» доступна, только если разрешены все модели.' })
   }

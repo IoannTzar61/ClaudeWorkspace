@@ -123,15 +123,26 @@ type AssistantStatus = {
   mode: 'claude' | 'demo' | 'subscription'
   ready: boolean
   defaultModel?: string | null
+  /** Хост совместимого сервиса, если запросы идут не в api.anthropic.com. */
+  provider?: string | null
 }
 
-type ModelChoice = '' | 'opus' | 'sonnet' | 'haiku'
+/** '' — авто, алиас Claude или m:<id> — модель совместимого сервиса. */
+type ModelChoice = '' | 'opus' | 'sonnet' | 'haiku' | `m:${string}`
 type EffortChoice = 'low' | 'medium' | 'high'
+
+type ProviderAuth = 'bearer' | 'x-api-key'
+type ProviderSettings = {
+  baseUrl: string; auth: ProviderAuth; model?: string
+  opusModel?: string; sonnetModel?: string; haikuModel?: string; subagentModel?: string; compat?: boolean
+}
+type ProviderModel = { id: string; label: string; claude: boolean }
 
 type ConnectionMode = Exclude<AssistantStatus['mode'], 'demo'>
 type ConnectionStatus = AssistantStatus & {
   apiKeyConfigured: boolean
   subscriptionReady: boolean
+  provider: ProviderSettings | null
 }
 
 type ProjectMode = 'read' | 'edit' | 'server' | 'auto' | 'auto-full'
@@ -279,6 +290,10 @@ const connectionBusy = ref<'load' | 'save' | null>(null)
 const connectionError = ref('')
 const connectionFeedback = ref('')
 const apiKey = ref('')
+// Совместимый сервис (0.9.4): форма — в components/ProviderSettings.vue.
+const providerDraft = ref<ProviderSettings | null>(null)
+const providerChanged = computed(() => connectionMode.value === 'claude'
+  && JSON.stringify(providerDraft.value) !== JSON.stringify(connection.value?.provider ?? null))
 const terminalId = ref('')
 const terminalOutput = ref('')
 const terminalRunning = ref(false)
@@ -361,12 +376,33 @@ const allModeKeys = Object.keys(modeLabels) as AccessMode[]
 const visibleModes = computed(() => allModeKeys
   .filter(mode => !userPermissions.value || userPermissions.value.modes.includes(mode))
   .map(mode => ({ value: mode === 'chat' ? '' as const : mode, label: modeLabels[mode] })))
-const visibleModels = computed(() => modelOptions.filter((option) => {
+// Модели совместимого сервиса (0.9.4): сервер отдаёт их только учёткам, которым разрешены все модели.
+const providerModels = ref<ProviderModel[]>([])
+const providerModelsLoaded = ref(false)
+const providerModelOptions = computed(() => providerModels.value.map(model => ({
+  value: ('m:' + model.id) as ModelChoice,
+  label: model.id + (model.claude ? '' : ' · не Claude'),
+  hint: (model.label !== model.id ? model.label + ' — ' : '') + 'модель сервиса ' + (assistant.value?.provider ?? '')
+    + (model.claude ? '' : '. Не Claude: с инструментами агента может работать плохо.'),
+})))
+const visibleBaseModels = computed(() => modelOptions.filter((option) => {
   const allowed = userPermissions.value?.models
   if (!allowed) return true
   // «Авто» — модель по умолчанию, она может оказаться любой: только если разрешены все.
-  return option.value ? allowed.includes(option.value) : allowed.length === 3
+  return option.value ? allowed.includes(option.value as AccessModel) : allowed.length === 3
 }))
+const visibleModels = computed(() => [...visibleBaseModels.value, ...providerModelOptions.value])
+
+async function loadProviderModels() {
+  try {
+    const response = await request<{ provider: string | null; models: ProviderModel[] }>('/api/models')
+    providerModels.value = response.models
+  } catch {
+    providerModels.value = []
+  } finally {
+    providerModelsLoaded.value = true
+  }
+}
 const effortRank = { low: 0, medium: 1, high: 2 } as const
 const visibleEfforts = computed(() => effortOptions.filter(option =>
   !userPermissions.value || effortRank[option.value] <= effortRank[userPermissions.value.maxEffort]))
@@ -379,7 +415,9 @@ const dailyLimitNote = computed(() => {
 const projectAvailable = computed(() => Boolean(assistant.value && assistant.value.mode !== 'demo' && visibleModes.value.length > 1))
 // Если выбранное стало недоступно (права изменили или сохранённый выбор от другой учётки) — берём разрешённое.
 watch([visibleModels, visibleEfforts, visibleModes, selectedModel, selectedEffort, projectMode], () => {
-  if (!visibleModels.value.some(option => option.value === selectedModel.value)) {
+  // Пока список моделей сервиса не загружен, сохранённый выбор m:<id> не сбрасываем.
+  const pendingProvider = !providerModelsLoaded.value && selectedModel.value.startsWith('m:')
+  if (!pendingProvider && !visibleModels.value.some(option => option.value === selectedModel.value)) {
     selectedModel.value = visibleModels.value[0]?.value ?? ''
   }
   if (!visibleEfforts.value.some(option => option.value === selectedEffort.value)) {
@@ -411,7 +449,7 @@ const serverBusyNote = computed(() => {
   return '⚠ Сервер занят: с ним сейчас работает ' + (lock.chatId ? (title ? 'чат «' + title + '»' : 'другой ваш чат') : 'другая учётная запись')
     + '. Дождитесь окончания того ответа или выберите режим без доступа к серверу.'
 })
-const modelHint = computed(() => modelOptions.find(option => option.value === selectedModel.value)?.hint ?? 'Модель Claude')
+const modelHint = computed(() => visibleModels.value.find(option => option.value === selectedModel.value)?.hint ?? 'Модель Claude')
 const activeProjectRun = computed(() => projectRun.value?.chatId === activeId.value ? projectRun.value : null)
 const waitingApprovalChat = computed(() => {
   const run = projectRun.value
@@ -482,7 +520,7 @@ const canSaveConnection = computed(() => {
   if (!current || current.mode === 'demo' || connectionBusy.value || terminalRunning.value) return false
   const newKey = apiKey.value.trim().length > 0
   if (connectionMode.value === 'claude' && !current.apiKeyConfigured && !newKey) return false
-  return connectionMode.value !== current.mode || (connectionMode.value === 'claude' && newKey)
+  return connectionMode.value !== current.mode || (connectionMode.value === 'claude' && newKey) || providerChanged.value
 })
 const statusLabel = computed(() => {
   if (!assistant.value) return 'Проверяем подключение'
@@ -490,6 +528,7 @@ const statusLabel = computed(() => {
     return assistant.value.ready ? 'Claude по подписке' : 'Нужен вход в Claude'
   }
   if (assistant.value.mode === 'demo') return assistant.value.ready ? 'Демо-режим' : 'Демо недоступно'
+  if (assistant.value.provider) return assistant.value.ready ? 'API: ' + assistant.value.provider : 'Нужен ключ сервиса'
   return assistant.value.ready ? 'Claude через API' : 'Нужен API-ключ'
 })
 const prompts = [
@@ -656,6 +695,7 @@ async function loadWorkspace() {
     if (version !== workspaceVersion) return
     replaceChatList(listResponse, titleVersion)
     if (!assistant.value || statusVersion === connectionVersion) assistant.value = statusResponse
+    void loadProviderModels()
     if (!activeId.value && chats.value[0]) await selectChat(chats.value[0].id)
   } catch (caught) {
     if (version === workspaceVersion && !expireSession(caught))
@@ -1093,7 +1133,10 @@ function cancelConnectionSettings(event: Event) {
 
 function updateConnection(status: ConnectionStatus) {
   connection.value = status
-  assistant.value = { mode: status.mode, ready: status.ready }
+  providerDraft.value = status.provider
+  const provider = status.mode === 'claude' && status.provider ? new URL(status.provider.baseUrl).host : null
+  assistant.value = { mode: status.mode, ready: status.ready, provider, defaultModel: status.provider?.model ?? assistant.value?.defaultModel }
+  void loadProviderModels()
 }
 
 async function refreshConnection() {
@@ -1252,6 +1295,7 @@ async function saveConnection() {
     const status = await request<ConnectionStatus>('/api/settings/connection', 'PUT', {
       mode,
       ...(key ? { apiKey: key } : {}),
+      ...(providerChanged.value ? { provider: providerDraft.value } : {}),
     })
     if (version !== connectionVersion) return
     updateConnection(status)
@@ -1259,7 +1303,7 @@ async function saveConnection() {
   } catch (caught) {
     if (version !== connectionVersion || expireSession(caught)) return
     connectionError.value = caught instanceof RequestError && caught.status === 400
-      ? 'Проверьте формат ключа Anthropic API и попробуйте ещё раз.'
+      ? errorText(caught, 'Проверьте формат ключа и адрес API и попробуйте ещё раз.')
       : 'Не удалось сохранить настройки. Попробуйте ещё раз.'
   } finally {
     if (version === connectionVersion) connectionBusy.value = null
@@ -3040,7 +3084,7 @@ onMounted(() => {
   // Восстанавливаем выбор модели и уровня вовлечённости из прошлого визита.
   try {
     const model = localStorage.getItem('cw-model') as ModelChoice | null
-    if (model !== null && modelOptions.some(option => option.value === model)) selectedModel.value = model
+    if (model !== null && (modelOptions.some(option => option.value === model) || /^m:[\w.:/@+-]{1,120}$/.test(model))) selectedModel.value = model
     const effort = localStorage.getItem('cw-effort') as EffortChoice | null
     if (effort && effortOptions.some(option => option.value === effort)) selectedEffort.value = effort
   } catch { /* localStorage недоступен — используем значения по умолчанию */ }
@@ -3834,7 +3878,10 @@ async function stopBrowserWindow() {
               </template>
               <label for="model-choice" class="sr-only">Модель Claude</label>
               <select id="model-choice" v-model="selectedModel" class="chip-select" :disabled="Boolean(outgoing)" :title="modelHint" @change="rememberChatSettings">
-                <option v-for="option in visibleModels" :key="option.value" :value="option.value">{{ option.label }}</option>
+                <option v-for="option in visibleBaseModels" :key="option.value" :value="option.value">{{ option.label }}</option>
+                <optgroup v-if="providerModelOptions.length" :label="'Сервис ' + (assistant?.provider ?? '')">
+                  <option v-for="option in providerModelOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </optgroup>
               </select>
               <label for="effort-choice" class="sr-only">Уровень вовлечённости</label>
               <select id="effort-choice" v-model="selectedEffort" class="chip-select" :disabled="Boolean(outgoing)" title="Сколько Claude думает перед ответом" @change="rememberChatSettings">
@@ -4317,7 +4364,7 @@ async function stopBrowserWindow() {
             </div>
           </div>
           <div v-else class="connection-key">
-            <label for="anthropic-key">{{ connection.apiKeyConfigured ? 'Новый API-ключ' : 'API-ключ Anthropic' }}</label>
+            <label for="anthropic-key">{{ connection.apiKeyConfigured ? 'Новый API-ключ' : providerDraft ? 'Ключ сервиса' : 'API-ключ Anthropic' }}</label>
             <input
               id="anthropic-key"
               v-model="apiKey"
@@ -4331,7 +4378,14 @@ async function stopBrowserWindow() {
               :disabled="Boolean(connectionBusy)"
               :placeholder="connection.apiKeyConfigured ? 'Введите ключ, чтобы заменить сохранённый' : 'Вставьте ключ из Anthropic Console'"
             >
-            <p id="connection-api-note" class="connection-copy">Запросы через API оплачиваются отдельно по тарифам Anthropic Console.</p>
+            <p id="connection-api-note" class="connection-copy">{{ providerDraft ? 'Запросы оплачиваются по тарифам сервиса.' : 'Запросы через API оплачиваются отдельно по тарифам Anthropic Console.' }}</p>
+            <ProviderSettings
+              v-model="providerDraft"
+              :disabled="Boolean(connectionBusy)"
+              :key-saved="connection.apiKeyConfigured"
+              :saved="connection.provider"
+              @expired="expireSession(new RequestError(401))"
+            />
           </div>
         </template>
         <p v-if="connectionError" class="connection-error" role="alert">{{ connectionError }}</p>
@@ -4341,7 +4395,7 @@ async function stopBrowserWindow() {
             Обновить статус
           </button>
           <button
-            v-if="connection && (connectionMode !== connection.mode || apiKey.trim() || connectionBusy === 'save')"
+            v-if="connection && (connectionMode !== connection.mode || apiKey.trim() || providerChanged || connectionBusy === 'save')"
             class="button primary"
             type="submit"
             :disabled="!canSaveConnection"

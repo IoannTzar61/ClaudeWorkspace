@@ -6,7 +6,8 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
-import { getConnectionSettings } from './connection-settings'
+import { getConnectionSettings, type ProviderSettings } from './connection-settings'
+import { isProviderModelChoice, providerModelPrefix } from './provider-models'
 import type { ModelBlock } from './attachments'
 import type { ApprovalAsk, ApprovalDecision } from './project-approval'
 import {
@@ -18,7 +19,11 @@ export type ConversationLine = { role: 'user' | 'assistant'; content: string }
 
 // Модели, которые можно выбрать в интерфейсе. Алиасы понимает Claude Code.
 export const modelChoices = ['opus', 'sonnet', 'haiku'] as const
-export type ModelChoice = typeof modelChoices[number]
+/** Алиас Claude или модель совместимого сервиса в виде m:<id> (0.9.4). */
+export type ModelChoice = typeof modelChoices[number] | `m:${string}`
+export function isModelChoice(value: unknown): value is ModelChoice {
+  return (modelChoices as readonly unknown[]).includes(value) || isProviderModelChoice(value)
+}
 // Уровень вовлечённости = бюджет на «размышления» перед ответом.
 export const effortChoices = ['low', 'medium', 'high'] as const
 export type EffortChoice = typeof effortChoices[number]
@@ -95,7 +100,7 @@ type ClaudeDirectories = {
   configDir: string
 }
 type SubscriptionRuntime = ClaudeDirectories & { mode: 'subscription'; executablePath: string }
-type ClaudeRuntime = SubscriptionRuntime | (ClaudeDirectories & { mode: 'claude'; apiKey: string })
+type ClaudeRuntime = SubscriptionRuntime | (ClaudeDirectories & { mode: 'claude'; apiKey: string; provider?: ProviderSettings })
 
 const loopback = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 // Внешний таймаут в messages.post.ts всегда на 30 с больше, чтобы первым срабатывал этот.
@@ -135,7 +140,7 @@ function claudeDirectories(): ClaudeDirectories | undefined {
 }
 
 export async function prepareAssistant(): Promise<PreparedAssistant> {
-  const { mode, apiKey } = getConnectionSettings()
+  const { mode, apiKey, provider } = getConnectionSettings()
   if (mode === 'demo') {
     return isLocalDemo() ? { mode, ready: true, run: streamDemo } : { mode, ready: false }
   }
@@ -148,15 +153,25 @@ export async function prepareAssistant(): Promise<PreparedAssistant> {
       : { mode, ready: false }
   }
   if (directories && apiKey) {
-    const runtime: ClaudeRuntime = { mode, ...directories, apiKey }
+    const runtime: ClaudeRuntime = { mode, ...directories, apiKey, provider }
     return { mode, ready: true, run: request => streamClaude(runtime, request) }
   }
   return { mode, ready: false }
 }
 
-export async function assistantStatus(): Promise<{ mode: AssistantMode; ready: boolean; defaultModel: string | null }> {
+/** Сервис, через который идут запросы в режиме API (только адрес, без ключа). */
+function providerInfo(mode: AssistantMode, provider: ProviderSettings | undefined) {
+  if (mode !== 'claude' || !provider) return null
+  return { host: new URL(provider.baseUrl).host, model: provider.model ?? null }
+}
+
+export async function assistantStatus(): Promise<{
+  mode: AssistantMode; ready: boolean; defaultModel: string | null; provider: string | null
+}> {
   const { mode, ready } = await prepareAssistant()
-  return { mode, ready, defaultModel: process.env.WORKSPACE_CLAUDE_MODEL || null }
+  let info: ReturnType<typeof providerInfo> = null
+  try { info = providerInfo(mode, getConnectionSettings().provider) } catch { /* статус без сервиса */ }
+  return { mode, ready, defaultModel: info?.model || process.env.WORKSPACE_CLAUDE_MODEL || null, provider: info?.host ?? null }
 }
 
 export async function subscriptionReady(): Promise<boolean> {
@@ -169,8 +184,10 @@ export async function connectionStatus(): Promise<{
   ready: boolean
   apiKeyConfigured: boolean
   subscriptionReady: boolean
+  /** Совместимый сервис: настройки без ключа. */
+  provider: ProviderSettings | null
 }> {
-  const { mode, apiKey } = getConnectionSettings()
+  const { mode, apiKey, provider } = getConnectionSettings()
   const cliReady = mode !== 'demo' && await subscriptionReady()
   const apiKeyConfigured = Boolean(apiKey)
   let ready = false
@@ -179,7 +196,7 @@ export async function connectionStatus(): Promise<{
     case 'claude': ready = apiKeyConfigured && Boolean(claudeDirectories()); break
     case 'subscription': ready = cliReady; break
   }
-  return { mode, ready, apiKeyConfigured, subscriptionReady: cliReady }
+  return { mode, ready, apiKeyConfigured, subscriptionReady: cliReady, provider: provider ?? null }
 }
 
 async function subscriptionRuntime(cwd: string): Promise<SubscriptionRuntime | undefined> {
@@ -229,6 +246,40 @@ async function streamDemo({ prompt, signal, onDelta }: AssistantRequest): Promis
   return { text, sessionId: null }
 }
 
+/**
+ * Окружение режима API. С совместимым сервисом — его адрес, ключ нужным способом и модели слотов.
+ * Пустые слоты получают основную модель: иначе служебные запросы Claude Code (Haiku) уходят
+ * на модель, которой у сервиса может не быть.
+ */
+function apiEnvironment(apiKey: string, provider: ProviderSettings | undefined): Record<string, string> {
+  if (!provider) return { ANTHROPIC_API_KEY: apiKey }
+  const env: Record<string, string> = {
+    ANTHROPIC_BASE_URL: provider.baseUrl,
+    ...(provider.auth === 'bearer' ? { ANTHROPIC_AUTH_TOKEN: apiKey } : { ANTHROPIC_API_KEY: apiKey }),
+  }
+  const main = provider.model
+  if (main) env.ANTHROPIC_MODEL = main
+  const slots: Array<[string, string | undefined]> = [
+    ['ANTHROPIC_DEFAULT_OPUS_MODEL', provider.opusModel],
+    ['ANTHROPIC_DEFAULT_SONNET_MODEL', provider.sonnetModel],
+    ['ANTHROPIC_DEFAULT_HAIKU_MODEL', provider.haikuModel],
+    ['CLAUDE_CODE_SUBAGENT_MODEL', provider.subagentModel],
+  ]
+  for (const [name, value] of slots) {
+    const model = value || main
+    if (model) env[name] = model
+  }
+  if (provider.compat) env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS = '1'
+  return env
+}
+
+/** Модель для SDK: алиас как есть, m:<id> — только при настроенном сервисе, иначе модель по умолчанию. */
+function sdkModel(runtime: ClaudeRuntime, model: ModelChoice | undefined): string | undefined {
+  if (!model) return undefined
+  if (!model.startsWith(providerModelPrefix)) return model
+  return runtime.mode === 'claude' && runtime.provider ? model.slice(providerModelPrefix.length) : undefined
+}
+
 function createChildEnvironment(runtime: ClaudeRuntime): Record<string, string | undefined> {
   // Subscription can use only the native login, even if the app environment
   // also contains an Anthropic key, a token, profile, or cloud provider config.
@@ -237,7 +288,7 @@ function createChildEnvironment(runtime: ClaudeRuntime): Record<string, string |
   return {
     ...inherited,
     ...(runtime.mode === 'claude'
-      ? { ANTHROPIC_API_KEY: runtime.apiKey }
+      ? apiEnvironment(runtime.apiKey, runtime.provider)
       : { XDG_CONFIG_HOME: join(runtime.configDir, 'xdg-config') }),
     CLAUDE_CONFIG_DIR: runtime.configDir,
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
@@ -319,7 +370,9 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
           ENABLE_TOOL_SEARCH: 'false',
         },
         abortController: controller,
-        model: request.model || process.env.WORKSPACE_CLAUDE_MODEL || undefined,
+        // С сервисом модель по умолчанию задаёт ANTHROPIC_MODEL, поэтому WORKSPACE_CLAUDE_MODEL не подставляем.
+        model: sdkModel(runtime, request.model)
+          || (runtime.mode === 'claude' && runtime.provider ? undefined : process.env.WORKSPACE_CLAUDE_MODEL || undefined),
         maxThinkingTokens: request.effort ? thinkingBudget[request.effort] : undefined,
         // Обычный чат: несколько шагов для навыков, веба и коннекторов (лимит действий — в project-sdk.ts).
         // С доверенными папками в «Обычном чате» работа идёт по файлам — как в режимах проекта.

@@ -324,8 +324,8 @@ const effortRank: Record<EffortLevel, number> = { low: 0, medium: 1, high: 2 }
 /** Проверяет запрос на ответ по правам учётки. Возвращает модель, которую нужно использовать. */
 export function enforcePermissions(
   user: User,
-  request: { mode: AccessMode; model?: AccessModel; effort?: EffortLevel },
-): { model?: AccessModel } {
+  request: { mode: AccessMode; model?: AccessModel | `m:${string}`; effort?: EffortLevel },
+): { model?: AccessModel | `m:${string}` } {
   const p = user.permissions
   if (isServerMode(request.mode) && !user.primary) {
     throw createError({ statusCode: 403, message: 'Доступ к серверу (Сервер, AUTO, AUTO root) есть только у главной учётной записи.' })
@@ -340,7 +340,12 @@ export function enforcePermissions(
     throw createError({ statusCode: 403, message: 'Такая глубина размышлений недоступна для вашей учётной записи.' })
   }
   let model = request.model
-  if (model && !p.models.includes(model)) {
+  // Модели совместимого сервиса (m:<id>) — только учёткам, которым разрешены все модели.
+  if (model?.startsWith('m:')) {
+    if (p.models.length < allModels.length) {
+      throw createError({ statusCode: 403, message: 'Модели внешнего сервиса доступны только учёткам, которым разрешены все модели.' })
+    }
+  } else if (model && !p.models.includes(model as AccessModel)) {
     throw createError({ statusCode: 403, message: 'Эта модель недоступна для вашей учётной записи.' })
   }
   // «Авто» означает модель по умолчанию, она может быть любой — подставляем разрешённую.
