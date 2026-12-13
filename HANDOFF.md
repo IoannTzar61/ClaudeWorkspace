@@ -81,3 +81,19 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Откат серверных файлов: взять из `/opt/claude-workspace/project-base` (они не менялись с v0.9.6), удалить два новых файла.
 - Не проверено вживую: настоящий отказ API (нужен чат с ~30 крупными фото на API-ключе).
 - **Следующий шаг: 5.3** — `prepareModelImage` (ffmpeg в песочнице, 512/1024/1568, без EXIF, кэш по хешу) для `FolderRead` и вложений, затем `FolderContactSheet`.
+
+## 2026-12-13 — п. 5.3 сделан (в черновике, не выпущено)
+- Новый `server/utils/model-images.ts`: `prepareModelImage(path, 'preview'|'normal'|'full')` — 512/1024/1568 px,
+  поворот по EXIF, без метаданных, JPEG q85 (PNG для скриншотов/прозрачности). Делает PIL (`python3 -I`) в песочнице
+  FolderConvert (nobody, без сети). Кэш: `/var/lib/claude-workspace/model-images/<sha256>-<px>.{jpg,png,json}`, 0600, чистка >14 дней.
+  Если песочница/PIL недоступны — оригинал до 3,7 МБ, как в 0.9.6; битая картинка — ошибка, оригинал не отдаётся.
+  Вместо ffmpeg взят PIL: он сам поворачивает по EXIF и защищён от «бомб» (лимит 120 Мп). Оба ставит cw-update.
+- `FolderRead`: параметр `size` (по умолчанию normal), отказа «больше 3,7 МБ» нет, bmp/tif тоже; лимит 20 картинок за ответ.
+- Новый инструмент `FolderContactSheet` (до 48 миниатюр с номерами и именами, страницы через start).
+- Вложения чата: картинка любого размера уходит копией 1568 px (`attachmentsForModel` стал async).
+- `file-tools.ts`: экспорт `createFilesStage` и `runFileSandbox`. Подсказка агенту в `chatInstruction`.
+- Тест `tests/model-images.test.ts` (30 фото по 4000 px, EXIF, кэш, битый файл). Песочница теста — своя папка
+  `/var/tmp/cw-test-stage-*` (CW_FILE_STAGE), иначе параллельный file-tools.test ловит чужие cw-file-*.
+- Проверено: сборка, typecheck 0, тесты 37/37 (параллельно, дважды). Не проверено: живая панель и реальный API.
+- **Следующий шаг: 5.5** (сжатие крупных вложений сделано в 5.3 — остаётся только PDF) или возврат к 1.2d «Доступ».
+  5.4 (инструкция агенту) частично сделана в chatInstruction; для режимов Shell/AUTO картинки читает встроенный Read SDK.
