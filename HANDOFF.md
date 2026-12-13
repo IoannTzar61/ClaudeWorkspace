@@ -121,3 +121,20 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Откат: `cp /root/cw-097-work/app.vue.step-e1 …/project-draft/app/app.vue`, удалить ConnectionSettings.vue и utils/connection.ts.
 - Не проверено вживую: вход по подписке через терминал, смена аккаунта, сохранение ключа/сервиса, статус в шапке.
 - **Следующий шаг:** окна агентов и имени (`AgentDialog.vue`, `NameDialog.vue`, ~15 КБ), затем `useSlash`, боковая панель.
+
+## 2026-12-13 — п. 1.2e: окна агента и названия вынесены (в черновике, не выпущено)
+- `app/components/NameDialog.vue`: общее окно ввода названия, в app.vue два экземпляра — `renameDialog` (чат, 120)
+  и `nameDialog` (группы, 60). Параметры — `NamePrompt` (`app/utils/name-dialog.ts`), сохранение — `prompt.save(name)`
+  из app.vue (`saveChatTitle(id, name)`, `saveGroupName(state, name)`; бросают ошибку — окно её показывает).
+  Экспорт: `open()`, `close()`, `busy`. Событие `expired`. Результат после выхода игнорируется (epoch).
+- `app/components/AgentDialog.vue`: форма агента, состояние внутри. Props `modes/models/efforts` (visible* из app.vue),
+  экспорт `open(agent?, copy)`, `close()`, события `saved` → `onAgentSaved` (список агентов остаётся в app.vue), `expired`.
+- `app/utils/agents.ts`: Agent, AgentForm, ModelChoice, EffortChoice, ChoiceOption, agentIcons, emptyAgentForm.
+- Отличия: у поля названия группы появился aria-describedby; сохранение агента после выхода больше не пишет в новую сессию.
+- app.vue: 163 → 152 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e3.py`.
+- `PLUGIN_TIMINGS` при сборке: 1.9 с — `vite:css` (16 вызовов), т.е. каждый компонент заново тянет app-scoped.css. Уйдёт в шаге f.
+- Сборка вручную: node в `/opt/claude-workspace/runtime/node/bin` (не в PATH), node_modules из `/opt/claude-workspace/app`.
+- Откат: `cp /root/cw-097-work/app.vue.step-e2 …/project-draft/app/app.vue`, удалить AgentDialog.vue, NameDialog.vue,
+  utils/agents.ts, utils/name-dialog.ts.
+- Не проверено вживую: новый/изменить/копировать агента, новая группа (в т.ч. из меню чата), переименование группы и чата.
+- **Следующий шаг:** команды через `/` (`composables/useSlash.ts`, ~11 КБ), затем боковая панель `ChatSidebar.vue` (~30 КБ).
