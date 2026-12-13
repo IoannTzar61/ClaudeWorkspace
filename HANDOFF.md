@@ -22,7 +22,7 @@
   Копии app.vue до шагов: `/root/cw-097-work/app.vue.orig`, `app.vue.step-a`. Пробная сборка: `/root/cw-097-work/build.sh`.
 
 ## Следующий шаг
-1.2 — продолжить шаг d с вкладки «Сервер» (сделаны a, b, c, d/usage; app.vue 274→216 КБ). Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
+1.2 — продолжить шаг d с вкладки «Обновления» (сделаны a, b, c, d/usage, d/server; app.vue 274→211 КБ). Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
 Замер app.vue: script 149 КБ (стр. 1–3298), template 111 КБ (3300–5011), scoped CSS 14,5 КБ.
 Порядок (после каждого шага — сборка в копии и сравнение поведения):
   a) scoped CSS → `app/assets/app-scoped.css` (`<style scoped src>`), −14,5 КБ;
@@ -34,7 +34,12 @@
      (без состояния: props report/busy/error, событие refresh; загрузка в app.vue, т.к. лимиты
      нужны шапке). Типы и форматирование (formatUsd/Tokens/Percent/Reset, severityClass,
      totalTokens) → `app/utils/usage.ts`. app.vue 225→216 КБ. Копия до шага: app.vue.step-c.
-     Осталось: server, updates, look, access;
+     ГОТОВО: server → `components/ServerSettings.vue` (так же без состояния: props info/busy/error,
+     событие refresh). Типы SystemInfo и formatBytes/formatDuration/percent/meterLevel →
+     `app/utils/system.ts` (formatBytes нужен и облакам в app.vue). app.vue 216→211 КБ.
+     Копия до шага: app.vue.step-d1, скрипт: /root/cw-097-work/step-d2.py.
+     Тесты: `node --import ./tests/setup.mjs --test tests/*.test.ts` (npm test молчит при -s).
+     Осталось: updates, look, access;
   e) общее состояние (currentUser, тосты, confirm) — в `app/composables/`.
   f) BrowserWindow пока подключает весь app-scoped.css (дубль ~3 КБ gzip) — после c/d разнести
      стили по компонентам, общие `connection-*` оставить в одном файле.
