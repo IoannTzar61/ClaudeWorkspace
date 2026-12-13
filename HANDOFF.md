@@ -1,0 +1,35 @@
+# Передача между сессиями (обновлять в конце каждой сессии)
+
+Текущая работа: **0.9.7**, план — `ROADMAP-0.9.7.md`, ветка `draft/v0.9.7` (только локально).
+Сервер и GitHub: v0.9.6. Последнее обновление файла: 2026-12-13.
+
+## Где что лежит
+- Код панели правится в черновике `/var/lib/claude-workspace/project-draft`
+  (база — `/opt/claude-workspace/project-base` = тег выпуска).
+- `deploy/`, `install.sh`, `CHANGELOG.md`, планы — только в `/root/cw-repo` (ветка `draft/v0.9.7`),
+  черновик их не публикует.
+- Ключ GitHub: `/root/.ssh/cw_github_deploy`, прописан в `core.sshCommand` — ручной git работает.
+
+## Сделано в 0.9.7
+- 0: черновик сброшен к v0.9.6 (старый: `/root/cw-draft-backup-20261213`).
+- 1.1: `cw-publish` возвращается на исходную ветку, `--from` = текущая ветка, отказ при
+  незакоммиченных правках, ключ для ручного git. Проверено на стенде с bare-репозиторием.
+- 1.6: этот файл.
+
+## Следующий шаг
+1.2 — разбить `app/app.vue` (274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
+Затем 1.4, потом 3.1 DeepSeek (ключ у владельца, вводится в настройках панели, не в чат).
+
+## Правила работы (уроки 0.9.4)
+- Команда Shell ≤ 4000 символов и ≤ 120 с: большие файлы писать частями, долгое — `systemd-run`.
+- Перед выпуском: `npm test`, `npm run typecheck`, сборка (их делает `cw-publish`).
+- Выпуск: из ветки `draft/v0.9.7` → `deploy/bin/cw-publish --main --tag v0.9.7 -m "…"`.
+  После — сверить скрипты в `/opt/claude-workspace/bin` с веткой (`sha256sum`).
+- Тег ставить только после проверки на сервере.
+
+## Проверка состояния
+```
+git -C /root/cw-repo log --oneline -5; cat /opt/claude-workspace/app/VERSION
+grep '"version"' /var/lib/claude-workspace/project-draft/package.json
+systemctl is-active claude-workspace nginx fail2ban
+```
