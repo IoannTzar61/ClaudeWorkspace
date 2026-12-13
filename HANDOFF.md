@@ -269,3 +269,17 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   если сервер не принял сообщение, выход из учётки во время ответа.
 - **Следующий шаг:** `useUploads` (вложения: pendingList, prepareImage, uploadPending, addFiles, drag&drop, ~8 КБ),
   затем `CloudDialog.vue` (~7 КБ) — после них app.vue < 70 КБ; дальше настройки чата/сессия, чтобы < 60 КБ.
+
+## 2026-12-14 — п. 1.2e (e10): вложения вынесены в composables/useUploads.ts (в черновике, не выпущено)
+- `app/composables/useUploads.ts` (~8 КБ): pendingByChat/pendingFiles/readyFiles/uploading, fileDropActive, лимиты,
+  pendingList, releasePreview, prepareImage, blobName, uploadPending, addFiles, removePending, onFilePick,
+  onComposerPaste, drag&drop, pendingLabel. Код дословный (скрипт сверил каждый удалённый блок с файлом).
+- Единственная замена: `'f' + ++pendingKey` → `nextPendingKey()` (счётчик внутри composable; им же пользуется
+  pickCloudEntry в app.vue вместе с pendingList и uploadLimit).
+- useUploads вызывается на месте прежних объявлений (сразу после outgoing), порядок инициализации прежний;
+  expireSession — объявление функции, поднимается. clearWorkspace и useSend получают те же имена.
+- app.vue: 84 → 77,7 КБ. Сборка ок (PLUGIN_TIMINGS не было), typecheck 0, тесты 37/37.
+- Откат: `cp /root/cw-097-work/app.vue.step-e10 …/project-draft/app/app.vue`, удалить composables/useUploads.ts.
+- Не проверено вживую: 📎, Ctrl+V скриншота (имя «скриншот-…»), перетаскивание в чат (подсветка), уменьшение больших
+  картинок, удаление вложения во время загрузки, лимит 10 файлов, файл из облака (☁).
+- **Следующий шаг:** `CloudDialog.vue` (окно облака, ~7 КБ скрипта + разметка), затем настройки чата/сессия, чтобы < 60 КБ.
