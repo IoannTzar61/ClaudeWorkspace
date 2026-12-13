@@ -138,3 +138,14 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   utils/agents.ts, utils/name-dialog.ts.
 - Не проверено вживую: новый/изменить/копировать агента, новая группа (в т.ч. из меню чата), переименование группы и чата.
 - **Следующий шаг:** команды через `/` (`composables/useSlash.ts`, ~11 КБ), затем боковая панель `ChatSidebar.vue` (~30 КБ).
+
+## 2026-12-13 — п. 1.2e: слеш-команды вынесены в composables/useSlash.ts (в черновике, не выпущено)
+- `app/composables/useSlash.ts` (~11 КБ): список команд, навыки (`/api/commands`), подсказки, `runSlashCommand`,
+  `handleSlashKey` (стрелки/Tab/Enter в списке подсказок — было в начале `onComposerKey`). Код перенесён без изменений.
+- Зависимости из app.vue передаются одним объектом `SlashContext` (те же имена: draft, error, activeId, outgoing,
+  visible*, selected*, projectMode, createChat, stopReply, openSettings, loadInstance…). Наружу: commandNotice,
+  slashIndex, slashSuggestions, pickSuggestion, handleSlashKey, runSlashCommand — шаблон app.vue не менялся.
+- app.vue: 152 → 141 КБ. Сборка ок, typecheck 0, тесты 37/37. Правка — короткий python с проверкой границ (строки 1882–2073).
+- Откат: `cp /root/cw-097-work/app.vue.step-e3 …/project-draft/app/app.vue`, удалить `app/composables/useSlash.ts`.
+- Не проверено вживую: /help, /model, /effort, /mode, /stop, /connectors, /folders, /version, навыки, Tab/Enter/стрелки.
+- **Следующий шаг:** боковая панель `ChatSidebar.vue` (~30 КБ: чаты, группы, агенты, меню, перетаскивание).
