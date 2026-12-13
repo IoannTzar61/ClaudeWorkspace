@@ -184,3 +184,17 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   группы, меню «⋯», перетаскивание, Ctrl+B, мобильное меню (оверлей), значок обновления, браузер/настройки/выход.
 - **Следующий шаг:** `composables/useAgents.ts` (~5 КБ) и область чата/поле ввода (~26 КБ, самая связанная часть),
   затем шаг f (стили по компонентам, уберёт PLUGIN_TIMINGS).
+
+## 2026-12-13 — п. 1.2e (e6): логика агентов вынесена в composables/useAgents.ts (в черновике, не выпущено)
+- `app/composables/useAgents.ts` (6,5 КБ): agents, agentsOpen, agentDialog (ref окна), expandedAgents, agentById,
+  agentModeLabel, chatsOfAgent, isMainChat, toggleAgentChats, makeMainChat, loadAgents, openAgentEditor,
+  onAgentSaved, askDeleteAgent, openAgent, startAgent. Перенесено без изменений, кроме `workspaceVersion` → `workspaceVersion()`.
+- Контекст `AgentsContext`: chats, chatMenu, error, createBusy, activeId, sidebarOpen, composer,
+  `workspaceVersion: () => workspaceVersion`, expireSession, openConfirm, selectChat. Composable обобщённый (C = Chat).
+- `applyAgentSettings` осталась в app.vue (настройки чата, тип ProjectMode). `ref="agentDialog"` в шаблоне проверен
+  компилятором: binding setup-maybe-ref → `ref_key: "agentDialog", ref: agentDialog`.
+- app.vue: 115 → 110 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e6.py` (--check).
+- Откат: `cp /root/cw-097-work/app.vue.step-e6 …/project-draft/app/app.vue`, удалить `app/composables/useAgents.ts`.
+- Не проверено вживую: открыть агента, новый чат агента, изменить/копировать/удалить, основной чат, раскрытие чатов агента.
+- **Следующий шаг:** область чата и поле ввода (~26 КБ, самая связанная часть) — вероятно в два шага
+  (лента сообщений `ChatMessages.vue`, затем поле ввода `ChatComposer.vue`); затем шаг f (стили).
