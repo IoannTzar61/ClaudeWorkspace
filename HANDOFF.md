@@ -15,9 +15,14 @@
 - 1.1: `cw-publish` возвращается на исходную ветку, `--from` = текущая ветка, отказ при
   незакоммиченных правках, ключ для ручного git. Проверено на стенде с bare-репозиторием.
 - 1.6: этот файл.
+- 1.2a: scoped CSS → `app/assets/app-scoped.css` (`<style scoped src>`), склейка сверена с исходником побайтно.
+- 1.2b: окно браузера → `app/components/BrowserWindow.vue` (open()/close() через ref, событие expired);
+  `RequestError`, `failedRequest`, `errorText`, `request` → `app/utils/api.ts` (автоимпорт Nuxt).
+  app.vue 274 → 243 КБ. Сборка, typecheck (0 ошибок), 29 тестов — ок. В живой панели не проверено.
+  Копии app.vue до шагов: `/root/cw-097-work/app.vue.orig`, `app.vue.step-a`. Пробная сборка: `/root/cw-097-work/build.sh`.
 
 ## Следующий шаг
-1.2 — разбить `app/app.vue` (274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
+1.2 — продолжить с шага c (сделаны a, b). Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
 Замер app.vue: script 149 КБ (стр. 1–3298), template 111 КБ (3300–5011), scoped CSS 14,5 КБ.
 Порядок (после каждого шага — сборка в копии и сравнение поведения):
   a) scoped CSS → `app/assets/app-scoped.css` (`<style scoped src>`), −14,5 КБ;
@@ -25,6 +30,8 @@
   c) облака → `components/CloudSettings.vue` (script 2448–2728 + секция settings-panel-cloud);
   d) остальные вкладки настроек (usage, server, updates, look, access) — по одной;
   e) общее состояние (currentUser, тосты, confirm) — в `app/composables/`.
+  f) BrowserWindow пока подключает весь app-scoped.css (дубль ~3 КБ gzip) — после c/d разнести
+     стили по компонентам, общие `connection-*` оставить в одном файле.
 Цель: каждый файл < 60 КБ.
 Затем 1.4, потом 3.1 DeepSeek (ключ у владельца, вводится в настройках панели, не в чат).
 
