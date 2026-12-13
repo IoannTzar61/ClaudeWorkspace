@@ -24,7 +24,10 @@
   Копии app.vue до шагов: `/root/cw-097-work/app.vue.orig`, `app.vue.step-a`. Пробная сборка: `/root/cw-097-work/build.sh`.
 
 ## Следующий шаг
-1.2 — продолжить шаг d с вкладки «Доступ» (сделаны a, b, c, d/usage, d/server, d/updates, d/look; app.vue 274→199 КБ). Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
+1.2 — шаг d ЗАВЕРШЁН (a, b, c, d/usage, d/server, d/updates, d/look, d/access; app.vue 274→182 КБ). Дальше шаг e (общее состояние), затем f (стили по компонентам).
+d/access → `components/AccessSettings.vue` (18 КБ, состояние внутри: пароль, учётки, форма). Типы учёток и modeLabels → `utils/access.ts`.
+Связь: props currentUser/instance/isAdmin/reloadSession; события expired/confirm; ref accessSettings.open() из openSettings
+(сбрасывает сообщения пароля и грузит учётки). Скрипт `/root/cw-097-work/step-d5.py`, копия до шага `app.vue.step-d4`. Сборка, typecheck 0, тесты 37/37. Разбить `app/app.vue` (было 274 КБ, инструмент черновика берёт до 256 КБ) на компоненты.
 Замер app.vue: script 149 КБ (стр. 1–3298), template 111 КБ (3300–5011), scoped CSS 14,5 КБ.
 Порядок (после каждого шага — сборка в копии и сравнение поведения):
   a) scoped CSS → `app/assets/app-scoped.css` (`<style scoped src>`), −14,5 КБ;
