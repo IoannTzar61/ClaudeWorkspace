@@ -71,3 +71,13 @@ git -C /root/cw-repo log --oneline -5; cat /opt/claude-workspace/app/VERSION
 grep '"version"' /var/lib/claude-workspace/project-draft/package.json
 systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 ```
+
+## 2026-12-13 — п. 5.1 и 5.2 сделаны (в черновике, не выпущено)
+- `server/utils/api-errors.ts` (новый): вид ошибки API (images / too_large / context / auth / billing / rate_limit / overloaded / model / invalid / server / max_turns / unknown), понятный текст, `redactDetail` убирает ключи из журнала.
+- `server/utils/assistant.ts`: сообщение ассистента с полем `error` (API Error) больше не идёт в ответ; при `is_error` бросается `AssistantApiError` вместо «Claude не завершил ответ».
+- `server/utils/chats.ts`: `resetChatSession(chatId)` — обнуляет `claude_session_id`, сообщения остаются.
+- `server/api/chats/[id]/messages.post.ts`: причина пишется в журнал (`[chat <id>] ответ не получен — …`); при images/too_large/context и сохранённой сессии — сброс сессии и один повтор с текстовой историей (если модель ещё ничего не написала); пользователь видит понятный текст вместо «Проверьте подключение».
+- `tests/api-errors.test.ts`: 4 теста. Итого 33/33, vue-tsc 0 ошибок, сборка ок.
+- Откат серверных файлов: взять из `/opt/claude-workspace/project-base` (они не менялись с v0.9.6), удалить два новых файла.
+- Не проверено вживую: настоящий отказ API (нужен чат с ~30 крупными фото на API-ключе).
+- **Следующий шаг: 5.3** — `prepareModelImage` (ffmpeg в песочнице, 512/1024/1568, без EXIF, кэш по хешу) для `FolderRead` и вложений, затем `FolderContactSheet`.
