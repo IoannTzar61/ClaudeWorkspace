@@ -316,3 +316,24 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Не проверено вживую: смена режима/модели/глубины и их запоминание у каждого чата (в т. ч. после перезагрузки),
   настройки агента в новом чате, модели совместимого сервиса, «Сервер занят», ограничение вариантов по правам учётки.
 - **Следующий шаг:** до цели < 60 КБ ~3 КБ — вход и сессия (loadSession, login, setup, takeSetupKey) → useSession.
+
+## 2026-12-14 — п. 1.2e (e13): экран входа вынесен в components/LoginScreen.vue (в черновике, не выпущено) — шаг e ЗАВЕРШЁН
+- Вместо задуманного useSession: сессия (session, sessionLoading, loginError, loadSession, expireSession, signOut)
+  связана с clearWorkspace/loadWorkspace и осталась в app.vue; вынесен экран входа целиком (<main class="access-shell">).
+- `app/components/LoginScreen.vue` (~8 КБ): разметка дословно (скрипт собрал её из вырезанного блока; замены только
+  sessionLoading → loading, loadSession → emit('retry')). Внутри: форма входа (loginName, password, loginBusy, signIn),
+  первый вход (setupKey/Password/Password2/Busy/Error, takeSetupKey, completeSetup), чтение workspace-login в onMounted.
+  Связь: props loading, session, afterLogin, afterSetup; v-model:error = loginError; событие retry → loadSession.
+  Scoped-стиль .connection-copy скопирован (остальное — глобальный workspace.css).
+- В app.vue: afterLogin / afterSetup — бывшие хвосты signIn / completeSetup (порядок вызовов прежний; их ошибки,
+  как раньше, ловятся в форме и показываются там). Тип Session → `utils/session.ts`. takeSetupKey по-прежнему
+  до loadSession: компонент монтируется первым (sessionLoading изначально true), onMounted дочернего раньше родителя.
+- Отличие: логин из localStorage читается при каждом показе экрана входа, а не один раз при загрузке (значение то же).
+- Мелочь на потом: в scoped-стилях app.vue селектор .connection-copy больше не используется (безвреден).
+- app.vue: 62,8 → 56,0 КБ (цель < 60 КБ достигнута). Сборка ок, typecheck 0, тесты 37/37.
+  Скрипт `/root/cw-097-work/step-e13.py` (--check), копия до шага `app.vue.step-e13`.
+- Откат: `cp /root/cw-097-work/app.vue.step-e13 …/project-draft/app/app.vue`, удалить components/LoginScreen.vue и utils/session.ts.
+- Не проверено вживую: вход (в т. ч. неверный пароль, пустой логин), «Сессия закончилась» после 401, «Повторить проверку»
+  при недоступном сервере, первый вход по ссылке ?key= (ключ исчезает из адреса) и без неё, переход в «Подключение» после него.
+- **Следующий шаг:** шаг 1.2 по разбиению закончен. Перед выпуском — применить черновик и пройти панель вручную
+  по спискам «не проверено вживую» шагов d–e13 и f.
