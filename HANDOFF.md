@@ -302,3 +302,17 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   во вкладке «Облако», переход по папкам/крошкам, смена диска, ошибки «до 10 файлов» и «больше 25 МБ».
 - **Следующий шаг:** до цели < 60 КБ ещё ~12 КБ: настройки чата (режим/модель/глубина, applyAgentSettings) и сессия/вход
   (loadSession, login, setup) — кандидаты в useChatSettings / useSession.
+
+## 2026-12-14 — п. 1.2e (e12): режим, модель и глубина вынесены в composables/useChatSettings.ts (в черновике, не выпущено)
+- `app/composables/useChatSettings.ts` (~11,9 КБ): modelOptions/effortOptions, selectedModel/selectedEffort, projectModes/
+  projectMode, visibleModes/visibleBaseModels/visibleModels/visibleEfforts (по правам учётки), модели совместимого сервиса
+  (providerModels, loadProviderModels), projectAvailable, watch «недоступное → разрешённое», projectNote, serverBusyNote,
+  modelHint, restoreChatSettings, rememberChatSettings, applyAgentSettings, восстановление/запись cw-model и cw-effort.
+  Код дословный (скрипт сверил каждую удалённую строку с composable). Новое: loadSavedChoice() — бывший кусок onMounted.
+- В app.vue остались serverLock (его обновляет replaceChatList) и права учётки (userPermissions, canSeeUsage и т. п.).
+  Вызов — сразу после serverLock; agentById передаётся стрелкой (useAgents вызывается ниже), как stopReply в useSlash.
+- app.vue: 71,8 → 62,8 КБ. Сборка ок, typecheck 0, тесты 37/37. Скрипт `/root/cw-097-work/step-e12.py` (--check).
+- Откат: `cp /root/cw-097-work/app.vue.step-e12 …/project-draft/app/app.vue`, удалить composables/useChatSettings.ts.
+- Не проверено вживую: смена режима/модели/глубины и их запоминание у каждого чата (в т. ч. после перезагрузки),
+  настройки агента в новом чате, модели совместимого сервиса, «Сервер занят», ограничение вариантов по правам учётки.
+- **Следующий шаг:** до цели < 60 КБ ~3 КБ — вход и сессия (loadSession, login, setup, takeSetupKey) → useSession.
