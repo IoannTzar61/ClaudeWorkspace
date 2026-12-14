@@ -373,3 +373,23 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Найдено: подготовка вложений (attachmentsForModel, placeUpload, PIL) идёт ДО registerRun — браузер в это время
   ничего не видит. placeUpload — синхронный copyFileSync (195 МБ ~0,2 с, 2 ГБ — секунды блокировки event loop).
 - Идеи пользователя: показывать этап обработки файлов; выбрать уже загруженный файл (вложения хранятся 30 дней).
+
+## 0.9.7 — этапы подготовки файлов в чате (идея пользователя 1)
+- Было: attachmentsForModel (копия в папку учётки, сжатие картинок) шла ДО registerRun — браузер до 16 с (30 фото) видел
+  только «Готовит ответ…»; placeUpload — синхронный copyFileSync (2 ГБ — секунды блокировки event loop для всех).
+- `messages.post.ts`: подготовка перенесена в `prepareFiles()` в начале answer() — поток уже открыт. Кадры
+  `{type:'stage', text}`: «Готовим файлы…», «Готовим файл 3 из 5: копируем в вашу папку / сжимаем картинку / читаем «имя» (размер)…»,
+  «Файлы готовы, передаём их Claude…». Кадры хранятся в run.frames — видны и при переподключении (/run).
+  Сообщение пользователя записывается и вложения привязываются, как раньше, до потока. «Стоп» во время подготовки работает
+  (signal.throwIfAborted между файлами) → кадр stopped. Ошибка подготовки теперь приходит в потоке (кадр error), а не HTTP-ошибкой.
+- `attachments.ts`: attachmentsForModel(…, place async, progress {onStage, signal}).
+- `folders.ts`: placeUpload async (fs/promises copyFile, COPYFILE_EXCL; EEXIST → следующее имя; недокопированный файл удаляется).
+  tests/folders.test.ts — await / assert.rejects.
+- Браузер: useSend — Outgoing.stage (сразу «Передаём файлы на сервер…», сбрасывается на первом delta/tool);
+  ChatMessages — подпись в «reply-progress»; utils/messages OutgoingView.stage.
+- Сборка ок (клиент 441 КБ / 136 КБ gzip), typecheck 0, тесты 37/37. Копия до шага: `/root/cw-097-work/step-g3-backup/`.
+- Откат: вернуть 7 файлов из копии в project-draft (messages.post.ts, attachments.ts, folders.ts, useSend.ts,
+  ChatMessages.vue, utils/messages.ts, tests/folders.test.ts).
+- Не проверено вживую: 30 фото (счётчик «N из 30»), архив обычной учётки (копия в папку), «Стоп» во время подготовки,
+  перезагрузка страницы во время подготовки (этап виден после переподключения).
+- **Следующий шаг:** идея 2 — выбрать уже загруженный файл (ждём ответа пользователя: 2а только вложения / 2б + папка учётки).
