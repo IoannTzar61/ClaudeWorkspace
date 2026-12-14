@@ -392,4 +392,23 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
   ChatMessages.vue, utils/messages.ts, tests/folders.test.ts).
 - Не проверено вживую: 30 фото (счётчик «N из 30»), архив обычной учётки (копия в папку), «Стоп» во время подготовки,
   перезагрузка страницы во время подготовки (этап виден после переподключения).
-- **Следующий шаг:** идея 2 — выбрать уже загруженный файл (ждём ответа пользователя: 2а только вложения / 2б + папка учётки).
+- Следующий шаг (сделан ниже): идея 2, вариант 2б.
+
+### 0.9.7 — «Файл с сервера» (кнопка 🗂, вариант 2б) — 14.12
+- Сервер: `server/utils/server-files.ts` — recentFiles (прошлые вложения учётки in+out, отправленные, path != '',
+  дубли по имя+размер, до 300), areaListing (одна папка в /srv/workspace/<логин>, без скрытых и ссылок, до 500),
+  attachStoredFile (жёсткая ссылка, иначе копия), attachAreaFile (open O_NOFOLLOW|O_NONBLOCK → realpath
+  /proc/self/fd → внутри области; копия ровно stat.size байт). Область, подменённая ссылкой наружу, = нет области.
+- `attachments.ts`: adoptFile(chatId, name, size, write) — те же проверки, что у загрузки (pending, квота, диск).
+  Замечание: вложение-ссылка считается в квоте 20 ГБ второй раз, хотя места на диске не занимает.
+- API: GET /api/files/recent, GET /api/files/folder?path=, POST /api/chats/:id/attach-existing {attachmentId}|{path}.
+- Клиент: components/ServerFilesDialog.vue (вкладки «Прошлые вложения» с поиском / «Моя папка»), кнопка 🗂 у 📎
+  (у всех учёток), useUploads.attachServerFile (phase 'copy' → «берём с сервера…»), composer.ts ServerFileSource.
+- Главная учётка видит тоже только /srv/workspace/<логин> (не весь сервер) — для остального есть Claude.
+- tests/server-files.test.ts: 7 тестов (.., ссылки на файл/папку/область, чужие вложения, ссылка vs копия).
+- Сборка ок (клиент 451 КБ / 138 КБ gzip), typecheck 0, тесты 44/44. Копия до шага: `/root/cw-097-work/step-g4-backup/`.
+- Откат: вернуть 6 файлов из копии; удалить server/utils/server-files.ts, server/api/files/, 
+  server/api/chats/[id]/attach-existing.post.ts, app/components/ServerFilesDialog.vue, tests/server-files.test.ts.
+- Не проверено вживую: окно на ПК и телефоне, приложить прошлый архив 195 МБ (должно быть мгновенно), файл из папки,
+  отправка с таким вложением, обычная учётка.
+- Замечено, не правил: pickCloudEntry в app.vue пишет «больше 25 МБ», хотя лимит вложений теперь 2 ГБ.
