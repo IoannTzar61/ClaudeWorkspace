@@ -1,5 +1,6 @@
-import { constants, closeSync, copyFileSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
+import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync,
   realpathSync, renameSync, rmdirSync, rmSync, statfsSync, unlinkSync, writeSync, chmodSync, existsSync } from 'node:fs'
+import { copyFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { getDatabase } from './database'
@@ -325,7 +326,7 @@ export function folderMove(owner: FolderOwner, folders: string[], fromInput: unk
  * Эта папка выдаётся чату без отдельного подтверждения: пользователь сам прислал файл, а область и так его.
  * Исходник в /var/lib/claude-workspace/uploads остаётся (из него панель отдаёт файл в чате).
  */
-export function placeUpload(owner: FolderOwner, chatId: string, source: string, name: string): { folder: string; path: string } {
+export async function placeUpload(owner: FolderOwner, chatId: string, source: string, name: string): Promise<{ folder: string; path: string }> {
   if (owner.primary) throw new Error('Главной учётке копия не нужна: у неё есть доступ к серверу.')
   if (!/^[a-f0-9-]{36}$/.test(chatId)) throw new Error('Неверный чат.')
   const clean = basename(name)
@@ -336,7 +337,15 @@ export function placeUpload(owner: FolderOwner, chatId: string, source: string, 
   for (let n = 0; n < 100; n++) {
     const path = join(folder, n ? `${stem}-${n}${ext}` : clean)
     if (existsSync(path) || isLink(path)) continue
-    copyFileSync(source, path, constants.COPYFILE_EXCL)
+    // v0.9.7: асинхронно — копия архива на 2 ГБ больше не останавливает панель для всех пользователей.
+    try {
+      await copyFile(source, path, constants.COPYFILE_EXCL)
+    } catch (error) {
+      // Имя успели занять между проверкой и копированием — пробуем следующее.
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue
+      rmSync(path, { force: true })
+      throw error
+    }
     return { folder, path }
   }
   throw new Error('Слишком много файлов с таким именем.')
@@ -487,26 +496,28 @@ export async function folderExtract(owner: FolderOwner, folders: string[], input
 
 /* ---------- Картинки для просмотра моделью (FolderRead) ---------- */
 
-const maxViewBytes = 3_700_000
-const imageTypes: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }
+const imageTypes = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff'])
 
-/** Картинка из разрешённой папки для показа модели: тип по содержимому, до 3,7 МБ. Иначе undefined. */
-export function folderImage(owner: FolderOwner, folders: string[], input: unknown): { data: string; mime: string } | undefined {
+/**
+ * Картинка из разрешённой папки для показа модели: путь и тип по содержимому, иначе undefined.
+ * v0.9.7: размер не ограничен — модели уходит уменьшенная копия (model-images.ts).
+ */
+export function folderImage(owner: FolderOwner, folders: string[], input: unknown): { path: string; mime: string } | undefined {
   const { path } = resolveInFolders(owner, folders, input)
-  if (!imageTypes[extname(path).slice(1).toLowerCase()]) return undefined
+  if (!imageTypes.has(extname(path).slice(1).toLowerCase())) return undefined
   const info = lstatSync(path)
   if (!info.isFile()) throw new Error('Это не обычный файл.')
-  if (info.size > maxViewBytes) {
-    throw new Error('Картинка больше 3,7 МБ: уменьши её через FolderConvert (action: convert, to: jpg, width: 1600).')
-  }
-  const data = readFileSync(path)
-  const head = data.subarray(0, 12)
+  const fd = openSync(path, 'r')
+  const head = Buffer.alloc(12)
+  try { readSync(fd, head, 0, 12, 0) } finally { closeSync(fd) }
   const mime = head.subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])) ? 'image/png'
     : head[0] === 0xff && head[1] === 0xd8 ? 'image/jpeg'
       : head.subarray(0, 4).toString('latin1') === 'GIF8' ? 'image/gif'
-        : head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp' : ''
-  if (!mime) throw new Error('Содержимое не похоже на png, jpg, gif или webp.')
-  return { data: data.toString('base64'), mime }
+        : head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp'
+          : head.subarray(0, 2).toString('latin1') === 'BM' ? 'image/bmp'
+            : /^(II\*\0|MM\0\*)$/.test(head.subarray(0, 4).toString('latin1')) ? 'image/tiff' : ''
+  if (!mime) throw new Error('Содержимое не похоже на png, jpg, gif, webp, bmp или tif.')
+  return { path, mime }
 }
 
 /* ---------- Упаковка в архив для скачивания (FolderPack) ---------- */

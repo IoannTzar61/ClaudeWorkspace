@@ -31,6 +31,7 @@ import {
   folderWrite, prepareFolder, resolveInFolders, type FolderOwner,
 } from './folders'
 import { convertTargets, folderConvert } from './file-tools'
+import { describeModelImage, folderContactSheet, maxSheetImages, prepareModelImage, type ModelImage } from './model-images'
 
 export type ProjectMode = 'read' | 'edit' | 'server' | 'auto' | 'auto-full'
 export const projectModes: ProjectMode[] = ['read', 'edit', 'server', 'auto', 'auto-full']
@@ -107,7 +108,9 @@ const chatInstruction = 'Обычный чат: команд на сервере
   + 'Все файлы, которые прислал пользователь, уже скопированы в его папку uploads/, путь указан в сообщении — '
   + 'не предлагай режимы «Сервер» или AUTO, работай с ними Folder*: архивы любого формата — FolderExtract; '
   + 'документы, PDF, таблицы, презентации, картинки, аудио и видео — FolderConvert (text, convert, info, frames); '
-  + 'картинки смотри через FolderRead. Готовый результат отдай пользователю через FolderShare '
+  + 'картинки смотри через FolderRead (size: preview/normal/full). Много фото (архив, папка) не открывай по одному: '
+  + 'сначала FolderContactSheet (превью-сетка), потом FolderRead только нужных; массовую обработку (уменьшить, '
+  + 'перевести формат) делай FolderConvert, а не просмотром. Готовый результат отдай пользователю через FolderShare '
   + '(несколько файлов или папку — сначала FolderPack в zip). '
   + 'Если навык требует Shell, покажи готовый результат текстом.' + webInstruction
 function folderInstruction(access: FolderAccess): string {
@@ -255,6 +258,9 @@ export function projectSdkOptions(mode: ProjectMode | 'chat', callbacks: Project
   let folderPrompts = 0
   const maxShellPrompts = 50
   let toolCalls = 0
+  // v0.9.7 (п. 5.3): картинки остаются в истории чата и уходят с каждым запросом — не больше 20 за ответ.
+  let modelImages = 0
+  const maxModelImages = 20
   let diagnosticsPrompts = 0
   let shellPrompts = 0
   let webPrompts = 0
@@ -509,19 +515,48 @@ export function projectSdkOptions(mode: ProjectMode | 'chat', callbacks: Project
       path: absPath,
       depth: z.number().int().min(1).max(4).optional(),
     }, ({ path, depth }) => folderRun('FolderList', path, access => folderList(access.owner, access.list(), path, depth)), readOptions),
-    tool('FolderRead', 'Прочитать текстовый файл (до 5 МБ) с номерами строк. Картинку png/jpg/gif/webp (до 3,7 МБ) '
-      + 'показывает как изображение. Документы, PDF, таблицы — сначала FolderConvert (action: text).', {
+    tool('FolderRead', 'Прочитать текстовый файл (до 5 МБ) с номерами строк. Картинку png/jpg/gif/webp/bmp/tif любого '
+      + 'размера показывает как изображение — уменьшенную копию (size: preview 512 px, normal 1024 px — по умолчанию, '
+      + 'full 1568 px — для мелкого текста). Не больше 20 картинок за ответ: пачку фото сначала смотри FolderContactSheet. '
+      + 'Документы, PDF, таблицы — сначала FolderConvert (action: text).', {
       path: absPath,
       offset: z.number().int().min(1).max(1_000_000).optional().describe('Номер первой строки, с 1.'),
       limit: z.number().int().min(1).max(400).optional().describe('Сколько строк, по умолчанию 300.'),
-    }, async ({ path, offset, limit }) => {
-      let image: { data: string; mime: string } | undefined
-      const result = await folderRun('FolderRead', path, (access) => {
-        image = folderImage(access.owner, access.list(), path)
-        return image ? '' : folderRead(access.owner, access.list(), path, offset, limit)
+      size: z.enum(['preview', 'normal', 'full']).optional().describe('Только для картинок: размер копии для просмотра.'),
+    }, async ({ path, offset, limit, size }) => {
+      let image: ModelImage | undefined
+      const result = await folderRun('FolderRead', path, async (access) => {
+        const found = folderImage(access.owner, access.list(), path)
+        if (!found) return folderRead(access.owner, access.list(), path, offset, limit)
+        if (modelImages >= maxModelImages) {
+          throw new Error(`уже показано ${maxModelImages} картинок за этот ответ. Остальные смотри превью-сеткой `
+            + '(FolderContactSheet) или обработай пачкой через FolderConvert, а итог опиши текстом.')
+        }
+        image = await prepareModelImage(found.path, size ?? 'normal')
+        modelImages++
+        return describeModelImage(basename(found.path), image)
       })
       if (!image || result.isError) return result
-      return { content: [{ type: 'image' as const, data: image.data, mimeType: image.mime }], isError: false }
+      return { content: [{ type: 'image' as const, data: image.data, mimeType: image.mime }, ...result.content], isError: false }
+    }, readOptions),
+    tool('FolderContactSheet', 'Превью-сетка картинок папки одной картинкой (до 48 миниатюр с номерами и именами файлов). '
+      + 'Для архивов и пачек фото: сначала сетка, потом FolderRead только нужных. Стоит как одна картинка.', {
+      path: absPath.describe('Папка с картинками.'),
+      start: z.number().int().min(1).max(100_000).optional().describe('С какой картинки по счёту, по умолчанию 1.'),
+      limit: z.number().int().min(1).max(maxSheetImages).optional().describe('Сколько миниатюр, по умолчанию 36.'),
+    }, async ({ path, start, limit }) => {
+      let sheet: { data: string; mime: string } | undefined
+      const result = await folderRun('FolderContactSheet', path, async (access) => {
+        if (modelImages >= maxModelImages) {
+          throw new Error(`уже показано ${maxModelImages} картинок за этот ответ — продолжи в следующем ответе или опиши итог текстом.`)
+        }
+        const made = await folderContactSheet(access.owner, access.list(), path, start, limit)
+        modelImages++
+        sheet = made
+        return made.text
+      })
+      if (!sheet || result.isError) return result
+      return { content: [{ type: 'image' as const, data: sheet.data, mimeType: sheet.mime }, ...result.content], isError: false }
     }, readOptions),
     tool('FolderWrite', 'Создать или полностью перезаписать текстовый файл. Недостающие папки создаются.', {
       path: absPath,

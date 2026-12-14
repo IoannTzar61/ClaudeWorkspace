@@ -330,6 +330,14 @@ export function recordMessage(
   return messageId
 }
 
+/**
+ * Сбрасывает сохранённую сессию модели (п. 5.2 плана 0.9.7). Сообщения чата остаются:
+ * следующий ответ пойдёт с текстовой историей, без картинок и файлов прошлых ходов.
+ */
+export function resetChatSession(chatId: string): void {
+  getDatabase().prepare('UPDATE chats SET claude_session_id = NULL WHERE id = ?').run(chatId)
+}
+
 function makeTitle(content: string): string {
   const characters = Array.from(content.replace(/\s+/g, ' '))
   return characters.length > 56 ? characters.slice(0, 55).join('') + '…' : characters.join('')

@@ -118,17 +118,17 @@ else:
   execFileSync('python3', ['-I', '-c', script, kind, path, JSON.stringify(entries)])
 }
 
-test('Загрузка: копия в области учётки, повтор не перезаписывает', () => {
+test('Загрузка: копия в области учётки, повтор не перезаписывает', async () => {
   const source = join(outside, 'upload.zip')
   makeArchive('zip', source, [['readme.txt', 'привет'], ['src/app.js', 'console.log(1)']])
-  const first = folders.placeUpload(user, chatId, source, 'project.zip')
+  const first = await folders.placeUpload(user, chatId, source, 'project.zip')
   assert.equal(first.folder, uploadsDir)
   assert.equal(first.path, join(uploadsDir, 'project.zip'))
-  const second = folders.placeUpload(user, chatId, source, 'project.zip')
+  const second = await folders.placeUpload(user, chatId, source, 'project.zip')
   assert.equal(second.path, join(uploadsDir, 'project-1.zip'))
-  assert.throws(() => folders.placeUpload(admin, chatId, source, 'project.zip'))
-  assert.throws(() => folders.placeUpload(user, '../../etc', source, 'x.zip'))
-  assert.throws(() => folders.placeUpload(user, chatId, source, '..'))
+  await assert.rejects(() => folders.placeUpload(admin, chatId, source, 'project.zip'))
+  await assert.rejects(() => folders.placeUpload(user, '../../etc', source, 'x.zip'))
+  await assert.rejects(() => folders.placeUpload(user, chatId, source, '..'))
 })
 
 test('Распаковка zip: рядом с архивом, повторно — в новую папку', async () => {

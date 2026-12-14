@@ -6,6 +6,7 @@ import {
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { createError } from 'h3'
 import { getDatabase } from './database'
+import { prepareModelImage, type ModelImage } from './model-images'
 
 // ---------- Настройки ----------
 const stateRoot = process.env.STATE_DIRECTORY?.split(':')[0] || '/var/lib/claude-workspace'
@@ -262,6 +263,46 @@ export async function receiveUpload(chatId: string, nameInput: unknown, declared
   return publicAttachment(row)
 }
 
+/**
+ * v0.9.7: файл, который уже есть на сервере (прошлое вложение, файл из папки учётки), становится новым
+ * неотправленным вложением чата — без повторной загрузки из браузера. write пишет содержимое во временный
+ * файл (жёсткая ссылка или копия). Проверки те же, что у загрузки: число файлов, квота, место на диске.
+ */
+export async function adoptFile(chatId: string, nameInput: unknown, size: number,
+  write: (temporary: string) => Promise<void>): Promise<Attachment> {
+  cleanupAttachments()
+  if (!size) throw createError({ statusCode: 400, message: 'Файл пустой.' })
+  if (size > maxUploadBytes) throw createError({ statusCode: 413, message: 'Файл больше 2 ГБ.' })
+  const pending = getDatabase().prepare(
+    "SELECT count(*) AS n FROM attachments WHERE chat_id = ? AND message_id IS NULL AND direction = 'in'",
+  ).get(chatId) as { n: number }
+  if (pending.n >= maxPendingPerChat) {
+    throw createError({ statusCode: 429, message: 'Слишком много неотправленных файлов в этом чате.' })
+  }
+  checkUploadQuota(chatId, size)
+  const name = safeFileName(nameInput)
+  const id = randomUUID()
+  const directory = chatDirectory(uploadsRoot, chatId)
+  const path = storedPath(directory, id, name)
+  const temporary = join(directory, '.' + id + '.part')
+  try {
+    await write(temporary)
+    const actual = lstatSync(temporary).size
+    if (!actual) throw createError({ statusCode: 400, message: 'Файл пустой.' })
+    if (actual > maxUploadBytes) throw createError({ statusCode: 413, message: 'Файл больше 2 ГБ.' })
+    renameSync(temporary, path)
+  } catch (error) {
+    rmSync(temporary, { force: true })
+    throw error
+  }
+  const row: AttachmentRow = {
+    id, chat_id: chatId, message_id: null, direction: 'in', name, mime: sniffMime(readHead(path), name),
+    size: lstatSync(path).size, path, created_at: new Date().toISOString(),
+  }
+  insertRow(row)
+  return publicAttachment(row)
+}
+
 /** Удаляет ещё не отправленный файл. */
 export function deletePendingUpload(userId: string, id: unknown): void {
   const row = typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)
@@ -424,27 +465,53 @@ function formatSize(bytes: number) {
  * Картинки и PDF идут в модель блоками, текст — прямо в сообщение, остальное — путём
  * на сервере (с ним Claude работает инструментами в режимах с командами).
  */
-export function attachmentsForModel(
+export async function attachmentsForModel(
   rows: AttachmentRow[],
   serverAccess: boolean,
   /** Без доступа к серверу (обычные учётки, v0.9.6): копирует файл в область пользователя и возвращает путь. */
-  place?: (row: AttachmentRow) => string | undefined,
-): { blocks: ModelBlock[]; note: string } {
+  place?: (row: AttachmentRow) => Promise<string | undefined> | string | undefined,
+  /** v0.9.7: этапы подготовки для браузера («Копируем…», «Сжимаем картинку 7 из 30…») и остановка «Стопом». */
+  progress?: { onStage?: (text: string) => void; signal?: AbortSignal },
+): Promise<{ blocks: ModelBlock[]; note: string }> {
   const blocks: ModelBlock[] = []
   const lines: string[] = []
   let inline = 0
-  for (const row of rows) {
+  const stage = (index: number, action: string, row: AttachmentRow) => {
+    if (!progress?.onStage) return
+    const of = rows.length > 1 ? ` ${index + 1} из ${rows.length}` : ''
+    progress.onStage(`Готовим файл${of}: ${action} «${row.name}» (${formatSize(row.size)})…`)
+  }
+  for (const [index, row] of rows.entries()) {
+    progress?.signal?.throwIfAborted()
     const kind = kindOf(row.mime, row.name)
     // Без доступа к серверу копию в папку пользователя получает каждый файл: картинку, PDF и текст тоже
     // можно конвертировать, распознать, править и отдать обратно инструментами Folder*.
     let copy: string | undefined
     if (!serverAccess && place) {
-      try { copy = place(row) } catch { copy = undefined }
+      stage(index, 'копируем в вашу папку', row)
+      try { copy = await place(row) } catch { copy = undefined }
+      progress?.signal?.throwIfAborted()
     }
+    if (kind === 'image') stage(index, 'сжимаем картинку', row)
+    else if ((kind === 'pdf' || kind === 'text') && row.size > 1024 * 1024) stage(index, 'читаем', row)
     const where = serverAccess ? '; путь на сервере: ' + row.path : copy ? '; копия для работы инструментами: ' + copy : ''
     const label = `«${row.name}» (${formatSize(row.size)})`
     const fits = inline + row.size <= maxInlineTotalBytes
-    if (kind === 'image' && row.size <= maxImageBytes && fits) {
+    // v0.9.7 (п. 5.3): картинка любого размера уходит уменьшенной копией (до 1568 px, без EXIF).
+    let image: ModelImage | undefined
+    if (kind === 'image') {
+      try {
+        image = await prepareModelImage(row.path, 'full')
+      } catch (error) {
+        console.warn('[attachments] картинку не удалось подготовить:', error instanceof Error ? error.message : error)
+      }
+    }
+    if (image && inline + image.bytes <= maxInlineTotalBytes) {
+      inline += image.bytes
+      blocks.push({ type: 'image', source: { type: 'base64', media_type: image.mime, data: image.data } })
+      const scaled = image.width && image.sourceWidth > image.width ? `, модели передана копия ${image.width}×${image.height}` : ''
+      lines.push(`- изображение ${label}: приложено к сообщению${scaled}${where}`)
+    } else if (kind === 'image' && !image && row.size <= maxImageBytes && fits) {
       inline += row.size
       blocks.push({ type: 'image', source: { type: 'base64', media_type: row.mime, data: readFileSync(row.path).toString('base64') } })
       lines.push(`- изображение ${label}: приложено к сообщению${where}`)

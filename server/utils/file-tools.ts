@@ -85,6 +85,28 @@ function sandbox(stage: Stage, command: string, args: string[], options: RunOpti
   })
 }
 
+/** Для model-images.ts (v0.9.7): песочница с копиями нескольких файлов — in/0.jpg, in/1.png… */
+export function createFilesStage(sources: string[]): Stage & { inputs: string[] } {
+  const stage = createStage()
+  const inputs: string[] = []
+  try {
+    sources.forEach((source, index) => {
+      const ext = extname(source).toLowerCase()
+      const input = join(stage.root, 'in', index + (/^\.[a-z0-9]{1,10}$/.test(ext) ? ext : ''))
+      copyFileSync(source, input, constants.COPYFILE_EXCL)
+      chmodSync(input, 0o600)
+      lchownSync(input, nobody, nobody)
+      inputs.push(input)
+    })
+  } catch (error) {
+    stage.done()
+    throw error
+  }
+  return { ...stage, inputs }
+}
+
+export { sandbox as runFileSandbox }
+
 /** Проверить вывод песочницы: только файлы и папки (остальное удаляется), всё переходит root, права 0644/0755. */
 function sanitizeTree(dir: string, maxFiles: number) {
   const state = { files: 0, bytes: 0, skipped: 0 }

@@ -10,7 +10,8 @@ import {
   type ModelChoice,
   type streamAssistant,
 } from '../../../utils/assistant'
-import { findChat, markServerAccess, recentChatContext, recordMessage, saveChatSettings } from '../../../utils/chats'
+import { findChat, markServerAccess, recentChatContext, recordMessage, resetChatSession, saveChatSettings } from '../../../utils/chats'
+import { AssistantApiError, poisonsSession } from '../../../utils/api-errors'
 import { createProjectApprover } from '../../../utils/project-approval'
 import { acquireServerLock, registerRun, releaseServerLock, sendRunToBackground, type RunFrame } from '../../../utils/active-runs'
 import { isShellMode, projectModes, type ProjectMode } from '../../../utils/project-sdk'
@@ -132,18 +133,7 @@ export default defineEventHandler(async (event) => {
     if (assistant.mode === 'subscription' || (assistant.mode === 'claude' && !chat.claude_session_id)) {
       history = recentChatContext(chat.id)
     }
-    if (uploads.length) {
-      // Без доступа к серверу файл копируется в область учётки, папка сразу выдаётся этому чату (v0.9.6).
-      const owner = { primary: user.primary, username: user.username }
-      const place = serverAccess || project ? undefined : (row: { chat_id: string; path: string; name: string }) => {
-        const placed = placeUpload(owner, chat.id, row.path, row.name)
-        addChatFolder(chat.id, placed.folder)
-        return placed.path
-      }
-      const prepared = attachmentsForModel(uploads, serverAccess, place)
-      modelBlocks = prepared.blocks
-      modelPrompt = (modelPrompt || 'Посмотри приложенные файлы.') + '\n\n' + prepared.note
-    }
+    // Файлы для модели готовятся уже в ответе (answer): поток открыт, и браузер видит этапы подготовки.
     const messageId = recordMessage(chat.id, 'user', prompt, undefined, uploads.map(file => file.name).join(', '))
     linkAttachments(uploads.map(file => file.id), messageId)
     if (serverAccess) markServerAccess(chat.id)
@@ -174,9 +164,31 @@ export default defineEventHandler(async (event) => {
     abort.abort()
   }, outerTimeout(serverAccess))
 
+  /** v0.9.7: копия в папку учётки и сжатие картинок — с этапами в потоке ответа (кадры stage). */
+  async function prepareFiles() {
+    if (!uploads.length) return
+    send({ type: 'stage', text: 'Готовим файлы…' })
+    // Без доступа к серверу файл копируется в область учётки, папка сразу выдаётся этому чату (v0.9.6).
+    const owner = { primary: user.primary, username: user.username }
+    const place = serverAccess || project ? undefined : async (row: { chat_id: string; path: string; name: string }) => {
+      const placed = await placeUpload(owner, chat.id, row.path, row.name)
+      addChatFolder(chat.id, placed.folder)
+      return placed.path
+    }
+    const prepared = await attachmentsForModel(uploads, serverAccess, place, {
+      onStage: text => send({ type: 'stage', text }),
+      signal: abort.signal,
+    })
+    abort.signal.throwIfAborted()
+    modelBlocks = prepared.blocks
+    modelPrompt = (modelPrompt || 'Посмотри приложенные файлы.') + '\n\n' + prepared.note
+    send({ type: 'stage', text: 'Файлы готовы, передаём их Claude…' })
+  }
+
   async function answer() {
     try {
-      const result = await runAssistant({
+      await prepareFiles()
+      const request: Parameters<typeof streamAssistant>[0] = {
         prompt: modelPrompt,
         attachments: modelBlocks,
         shareFile: (path, name) => {
@@ -232,7 +244,23 @@ export default defineEventHandler(async (event) => {
           allowed: (server, tool) => connectorAlwaysAllowed(user.id, server, tool),
           remember: (server, tool) => allowConnectorAlways(user.id, server, tool),
         } : undefined,
-      })
+      }
+      let result: Awaited<ReturnType<typeof streamAssistant>>
+      try {
+        result = await runAssistant(request)
+      } catch (failure) {
+        // п. 5.2: сессия «отравлена» картинками или длиной истории — каждый следующий запрос
+        // будет отклонён. Сбрасываем её и один раз повторяем с текстовой историей чата.
+        const canRetry = failure instanceof AssistantApiError && poisonsSession(failure.kind)
+          && Boolean(request.sessionId) && !partial.trim() && !shared.length && !abort.signal.aborted
+        if (!canRetry) throw failure
+        console.warn(`[chat ${chat.id}] сессия сброшена после ошибки API (${failure.kind}): ${failure.detail}`)
+        resetChatSession(chat.id)
+        // Текущее сообщение пользователя уже записано — в историю его не дублируем.
+        const context = recentChatContext(chat.id)
+        if (context.at(-1)?.role === 'user') context.pop()
+        result = await runAssistant({ ...request, sessionId: undefined, history: context })
+      }
       abort.signal.throwIfAborted()
       const answerId = recordMessage(chat.id, 'assistant', result.text, result.sessionId)
       linkAttachments(shared, answerId)
@@ -240,6 +268,22 @@ export default defineEventHandler(async (event) => {
     } catch (failure) {
       const limitMessage = failure instanceof AssistantLimitError ? failure.message : ''
       const expired = timedOut || isTimeout(failure)
+      // п. 5.1: настоящая причина — в журнал панели (journalctl -u claude-workspace).
+      const apiFailure = failure instanceof AssistantApiError ? failure : null
+      if (!stoppedByUser && !expired && !lostClient && !limitMessage) {
+        const detail = apiFailure ? `${apiFailure.kind}: ${apiFailure.detail}`
+          : (failure instanceof Error ? failure.message : String(failure)).slice(0, 500)
+        console.warn(`[chat ${chat.id}] ответ не получен — ${detail}`)
+      }
+      let apiMessage = ''
+      if (apiFailure) {
+        apiMessage = apiFailure.message
+        if (poisonsSession(apiFailure.kind)) {
+          // Даже если повтор не помог — следующее сообщение не упрётся в ту же сессию.
+          try { resetChatSession(chat.id) } catch { /* ignore */ }
+          apiMessage += ' Сессия чата сброшена: следующее сообщение уйдёт с текстовой историей без картинок. Если ошибка повторится, уменьшите вложения или начните новый чат.'
+        }
+      }
       // Сохраняем всё, что Claude успел написать и отдать, при любой ошибке, а не только при остановке.
       if (partial.trim() || shared.length) {
         const note = stoppedByUser ? 'ответ остановлен пользователем'
@@ -263,7 +307,7 @@ export default defineEventHandler(async (event) => {
           message: limitMessage || (expired
             ? 'Claude не успел ответить за отведённое время. Попросите продолжить или упростите вопрос.'
             : lostClient ? 'Ответ остановлен: браузер отключился больше чем на 2 минуты.'
-              : 'Ответ Claude не удалось получить. Проверьте подключение и попробуйте ещё раз.'),
+              : apiMessage || 'Ответ Claude не удалось получить. Проверьте подключение и попробуйте ещё раз.'),
         })
       }
     } finally {

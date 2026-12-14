@@ -14,6 +14,7 @@ import {
   chatSdkOptions, isShellMode, projectSdkOptions, type ConnectorPermissions, type FolderAccess, type ProjectMode,
 } from './project-sdk'
 import { invalidatePlanLimits, noteRateLimitRejection, usageFromResult, type TurnUsage } from './usage'
+import { AssistantApiError, classifyApiFailure, redactDetail } from './api-errors'
 
 export type ConversationLine = { role: 'user' | 'assistant'; content: string }
 
@@ -398,6 +399,8 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
     }
     let limitRejected: { resetsAt: string | null } | null = null
     let usageReported = false
+    // Ошибка API приходит как сообщение ассистента с полем error и текстом «API Error: …» (п. 5.1).
+    let apiError: { code?: string; text: string } | null = null
     for await (const event of turn) {
       deadline.throwIfAborted()
       if (event.type === 'system' && event.subtype === 'init') reportModel(event.model)
@@ -425,13 +428,26 @@ async function streamClaude(runtime: ClaudeRuntime, request: AssistantRequest): 
           if (needsBreak && frame.delta.text) { needsBreak = false; write('\n\n') }
           write(frame.delta.text)
         }
+      } else if (event.type === 'assistant' && (event as { error?: string }).error) {
+        // Текст ошибки не показываем как ответ модели — разбираем его ниже.
+        const text = event.message.content.map(block => block.type === 'text' ? block.text : '').join('')
+        apiError = { code: (event as { error?: string }).error, text }
       } else if (event.type === 'assistant' && event.parent_tool_use_id === null) {
         const text = event.message.content.map(block => block.type === 'text' ? block.text : '').join('')
         // В режимах проекта показываем текст между вызовами инструментов сразу, а не только в конце.
         if (request.project) { if (text.trim()) write((visible ? '\n\n' : '') + text) }
         else completeText = text
       } else if (event.type === 'result') {
-        if (event.subtype !== 'success' || event.is_error) throw new Error('Claude не завершил ответ.')
+        if (event.subtype !== 'success' || event.is_error) {
+          const raw = event as unknown as { result?: unknown; errors?: unknown }
+          const parts = [
+            apiError?.text,
+            typeof raw.result === 'string' ? raw.result : '',
+            Array.isArray(raw.errors) ? raw.errors.filter(item => typeof item === 'string').join('; ') : '',
+          ].filter(Boolean) as string[]
+          const text = parts.join(' | ') || event.subtype
+          throw new AssistantApiError(classifyApiFailure(apiError?.code, `${event.subtype} ${text}`), redactDetail(`[${event.subtype}] ${text}`))
+        }
         if (!event.session_id || (resume && event.session_id === resume)) {
           throw new Error('Claude не подтвердил новую сессию.')
         }
