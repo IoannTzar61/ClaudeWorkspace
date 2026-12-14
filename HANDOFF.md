@@ -350,3 +350,15 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 - Откат: вернуть 4 файла из копии в `project-draft/app/` (app.vue, composables/useUploads.ts, components/ChatComposer.vue, utils/composer.ts).
 - Не проверено вживую: архив 100+ МБ (процент, время, «сохраняется…»), крестик посреди загрузки (файл не появляется в
   /api/attachments, временный файл удалён), большая картинка («сжатие…»), файл из облака, телефон (ширина подписи).
+
+## 0.9.7 — загрузка обрывалась на ~120 МБ (по жалобе пользователя: 124 из 195 МБ)
+- Причина: Node 24 `server.requestTimeout` = 300 с на весь запрос вместе с телом. В журнале `H3Error: aborted`.
+  На ~3 Мбит/с это ~120–130 МБ. Повторено на тестовом Node-сервере (408 + aborted).
+- `server/plugins/upload-timeout.ts` (новый): на первом запросе берёт http.Server из `event.node.req.socket.server`
+  и ставит requestTimeout = 3 ч (2 ГБ при 3 Мбит/с ≈ 1,5 ч). headersTimeout (60 с) и nginx client_body_timeout (120 с) остаются.
+  Node читает requestTimeout при каждой проверке соединений — действует и на текущий запрос.
+- `useUploads.ts`: сторож в sendBody — нет новых байт 60 с (фаза send) или нет ответа 180 с (фаза save) → abort,
+  ошибка 408. Подписи: 408/502/504 → «прервана — добавьте снова», обрыв сети → «обрыв связи — добавьте снова».
+- Сборка ок (клиент 441 КБ / 136 КБ gzip), typecheck 0, тесты 37/37. Копия до шага: `/root/cw-097-work/step-g2-backup/`.
+- Откат: вернуть useUploads.ts из копии, удалить server/plugins/upload-timeout.ts.
+- Не проверено вживую: тот же архив 195 МБ на медленном канале (дольше 5 мин), подпись при обрыве, сторож при выключенной сети.
