@@ -446,3 +446,17 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 `model-images.ts`, `folders.ts`, `server/api/chats/[id]/messages.post.ts`. Копия до шага: /root/cw-098-work/step-h1-backup/.
 Не проверено вживую: настоящий архив в чате, обычная учётка, режимы проекта, «Стоп» во время конвейера.
 Известное: папка выдаётся чату — в чате не больше 10 папок (при лимите Claude получает подсказку RequestFolder).
+
+## 0.9.8 H2 — исправления после живой проверки конвейера (15.12)
+Проверка на настоящем архиве (139 HEIC с Mac) нашла три проблемы, исправлены в черновике:
+1. **Имена в zip без флага UTF-8** (архиватор macOS) читались как cp437 → «╨É╨æ…». `folders.ts`, extractScript:
+   функция `zipname` восстанавливает байты имени и пробует UTF-8, затем cp866 (Windows). Касается и `FolderExtract`.
+2. **Опись 67 КБ (~20 тыс. токенов)** → ~6 КБ. `archive-pipeline.ts`: папка — заголовком один раз, в строке
+   `№N имя — размер`; путь «открыть» задан правилом (jpg/<папка>/<имя>.jpg для HEIC, files/<папка>/<имя>), длинный
+   путь к папке архива — один раз.
+3. **EXIF в промежуточных JPEG** (jpg/, хранятся до 30 дней). `model-images.ts`: `stripJpegMetadata` вырезает
+   APP1/APP13/COM без перекодирования (heif-convert 1.17 не умеет не писать EXIF), JFIF и ICC остаются.
+Тесты: +3 в `tests/archive-pipeline.test.ts` (zip «как с Mac», «как с Windows», вырезание EXIF). Итого 52/52,
+типы 0, сборка ок. Замер описи: `/root/cw-098-work/scripts/measure-inventory.ts` (139 фото → 6,0 КБ).
+Откат: 4 файла из `/root/cw-098-work/step-h2-backup/` в черновик.
+Не проверено вживую: архив в чате после применения (имя папки, размер описи, нет EXIF в jpg/).
