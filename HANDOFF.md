@@ -460,3 +460,15 @@ systemctl is-active claude-workspace claude-workspace-nginx fail2ban
 типы 0, сборка ок. Замер описи: `/root/cw-098-work/scripts/measure-inventory.ts` (139 фото → 6,0 КБ).
 Откат: 4 файла из `/root/cw-098-work/step-h2-backup/` в черновик.
 Не проверено вживую: архив в чате после применения (имя папки, размер описи, нет EXIF в jpg/).
+
+## 0.9.8 H3 — имена из архивов с Mac в NFC (15.12)
+Живая проверка H2 (вложение d2f7478e…): кодировка, опись (4,7 КБ) и EXIF исправлены, но имена с «Й/Ё» оставались
+в NFD («И» + U+0306): путь, набранный моделью в NFC, не находился (ENOENT), Claude тратил ходы на ls.
+- `folders.ts`, extractScript: `rel()` делает `unicodedata.normalize('NFC', name)` — zip и tar, и FolderExtract.
+- `file-tools.ts`, `sanitizeTree`: файлы и папки из 7-Zip и конвертеров переименовываются в NFC (после chown на root;
+  если имя в NFC занято — остаётся как есть, ничего не перезаписывается).
+Тесты: +3 в `tests/archive-pipeline.test.ts` (NFD в zip с Mac, в tar.gz, через 7-Zip). Без исправления падают все три.
+Итого 55/55, пропущенных 0, типы 0, сборка ок.
+Откат: `server/utils/folders.ts`, `server/utils/file-tools.ts`, `tests/archive-pipeline.test.ts` из
+`/root/cw-098-work/step-h3-backup/` в черновик.
+Не проверено вживую: архив в чате после применения (путь из описи открывается через Read без ls).
