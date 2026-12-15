@@ -6,7 +6,9 @@ import {
 import { basename, extname, isAbsolute, join } from 'node:path'
 import { createError } from 'h3'
 import { getDatabase } from './database'
-import { prepareModelImage, type ModelImage } from './model-images'
+import { isHeicName, prepareModelImage, type ModelImage } from './model-images'
+import { isArchiveName, prepareArchive, removePreparedAttachment, removePreparedForChat } from './archive-pipeline'
+import type { FolderOwner } from './folders'
 
 // ---------- Настройки ----------
 const stateRoot = process.env.STATE_DIRECTORY?.split(':')[0] || '/var/lib/claude-workspace'
@@ -404,6 +406,7 @@ export function attachmentForDownload(userId: string, id: string | undefined): {
 export function removeChatFiles(chatId: string): void {
   if (!/^[a-f0-9-]{36}$/.test(chatId)) return
   for (const root of [uploadsRoot, outboxRoot]) rmSync(join(root, chatId), { recursive: true, force: true })
+  try { removePreparedForChat(chatId) } catch { /* v0.9.8: подготовленные архивы — не обязательно */ }
 }
 
 let lastCleanup = 0
@@ -425,11 +428,13 @@ export function cleanupAttachments(): void {
       if (row.path) rmSync(row.path, { force: true })
       remove.run(row.id)
     }
-    const expired = db.prepare("SELECT id, path FROM attachments WHERE path != '' AND created_at < ?")
-      .all(new Date(now - retentionMs).toISOString()) as Array<{ id: string; path: string }>
+    const expired = db.prepare("SELECT id, chat_id, path FROM attachments WHERE path != '' AND created_at < ?")
+      .all(new Date(now - retentionMs).toISOString()) as Array<{ id: string; chat_id: string; path: string }>
     const forget = db.prepare("UPDATE attachments SET path = '' WHERE id = ?")
     for (const row of expired) {
       rmSync(row.path, { force: true })
+      // v0.9.8: распакованный и подготовленный архив живёт столько же, сколько сам архив.
+      removePreparedAttachment(row.chat_id, row.id)
       forget.run(row.id)
     }
   } catch { /* очистка не должна мешать работе */ }
@@ -472,6 +477,11 @@ export async function attachmentsForModel(
   place?: (row: AttachmentRow) => Promise<string | undefined> | string | undefined,
   /** v0.9.7: этапы подготовки для браузера («Копируем…», «Сжимаем картинку 7 из 30…») и остановка «Стопом». */
   progress?: { onStage?: (text: string) => void; signal?: AbortSignal },
+  /**
+   * v0.9.8: конвейер архивов (archive-pipeline.ts) — сервер сам распаковывает, переводит HEIC, сжимает и даёт
+   * модели опись с обзорными листами. grant выдаёт чату папку с результатом (в режимах проекта не нужен).
+   */
+  archives?: { owner: FolderOwner; grant?: (dir: string) => void; toolsHint?: string },
 ): Promise<{ blocks: ModelBlock[]; note: string }> {
   const blocks: ModelBlock[] = []
   const lines: string[] = []
@@ -484,6 +494,26 @@ export async function attachmentsForModel(
   for (const [index, row] of rows.entries()) {
     progress?.signal?.throwIfAborted()
     const kind = kindOf(row.mime, row.name)
+    let archiveFailure = ''
+    if (archives && kind === 'other' && isArchiveName(row.name)) {
+      try {
+        const prepared = await prepareArchive(row, archives.owner, {
+          onStage: progress?.onStage, signal: progress?.signal,
+          budgetBytes: Math.max(0, maxInlineTotalBytes - inline), toolsHint: archives.toolsHint,
+        })
+        let granted = true
+        try { archives.grant?.(prepared.dir) } catch { granted = false }
+        inline += prepared.inlineBytes
+        blocks.push(...prepared.blocks)
+        lines.push(prepared.note + (granted ? '' : `\n  Папку не удалось выдать чату (лимит папок): попроси доступ к ${prepared.dir} через RequestFolder.`))
+        continue
+      } catch (error) {
+        progress?.signal?.throwIfAborted()
+        archiveFailure = error instanceof Error ? error.message : 'ошибка'
+        console.warn('[attachments] архив не подготовлен:', archiveFailure)
+        progress?.onStage?.(`Архив «${row.name}» не удалось подготовить на сервере (${archiveFailure.slice(0, 120)}) — передаём как файл…`)
+      }
+    }
     // Без доступа к серверу копию в папку пользователя получает каждый файл: картинку, PDF и текст тоже
     // можно конвертировать, распознать, править и отдать обратно инструментами Folder*.
     let copy: string | undefined
@@ -492,14 +522,17 @@ export async function attachmentsForModel(
       try { copy = await place(row) } catch { copy = undefined }
       progress?.signal?.throwIfAborted()
     }
-    if (kind === 'image') stage(index, 'сжимаем картинку', row)
+    // v0.9.8: фото HEIC с iPhone — тоже картинка для модели (переводится в JPEG и сжимается).
+    const heic = kind === 'other' && isHeicName(row.name)
+    if (kind === 'image' || heic) stage(index, heic ? 'переводим HEIC в JPEG и сжимаем' : 'сжимаем картинку', row)
     else if ((kind === 'pdf' || kind === 'text') && row.size > 1024 * 1024) stage(index, 'читаем', row)
-    const where = serverAccess ? '; путь на сервере: ' + row.path : copy ? '; копия для работы инструментами: ' + copy : ''
+    const where = (serverAccess ? '; путь на сервере: ' + row.path : copy ? '; копия для работы инструментами: ' + copy : '')
+      + (archiveFailure ? `; сервер не смог подготовить архив сам: ${archiveFailure.slice(0, 200)}` : '')
     const label = `«${row.name}» (${formatSize(row.size)})`
     const fits = inline + row.size <= maxInlineTotalBytes
     // v0.9.7 (п. 5.3): картинка любого размера уходит уменьшенной копией (до 1568 px, без EXIF).
     let image: ModelImage | undefined
-    if (kind === 'image') {
+    if (kind === 'image' || heic) {
       try {
         image = await prepareModelImage(row.path, 'full')
       } catch (error) {

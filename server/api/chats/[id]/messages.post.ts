@@ -178,6 +178,12 @@ export default defineEventHandler(async (event) => {
     const prepared = await attachmentsForModel(uploads, serverAccess, place, {
       onStage: text => send({ type: 'stage', text }),
       signal: abort.signal,
+    }, {
+      // v0.9.8: архив сервер готовит сам; папка с результатом выдаётся «Обычному чату» без подтверждения —
+      // она в области учётки, и файлы в ней пользователь прислал сам.
+      owner,
+      grant: project ? undefined : (dir) => { addChatFolder(chat.id, dir) },
+      toolsHint: project ? '(инструментом Read по полному пути)' : '(FolderRead, size: full)',
     })
     abort.signal.throwIfAborted()
     modelBlocks = prepared.blocks

@@ -114,7 +114,15 @@ function sanitizeTree(dir: string, maxFiles: number) {
     // Сначала забираем папку у nobody: потом в ней ничего не подменить.
     lchownSync(current, 0, 0)
     chmodSync(current, 0o755)
-    for (const name of readdirSync(current)) {
+    for (const raw of readdirSync(current)) {
+      // v0.9.8: имена из архивов с macOS приходят в NFD — приводим к NFC, чтобы путь, набранный моделью, находился.
+      // Если имя в NFC уже занято, оставляем как есть (ничего не перезаписываем).
+      let name = raw
+      const nfc = raw.normalize('NFC')
+      if (nfc !== raw && !existsSync(join(current, nfc)) && !isLink(join(current, nfc))) {
+        renameSync(join(current, raw), join(current, nfc))
+        name = nfc
+      }
       const full = join(current, name)
       const info = lstatSync(full)
       if (info.isDirectory()) { walk(full); continue }

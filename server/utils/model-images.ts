@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto'
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync,
+  statSync, writeFileSync,
+} from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import { createFilesStage, runFileSandbox } from './file-tools'
 import { isLink, resolveInFolders, type FolderOwner } from './folders'
@@ -74,7 +77,8 @@ if mode == 'one':
         flat(im).save(path, quality=85, optimize=True, progressive=True)
     print(json.dumps({'file': os.path.basename(path), 'w': im.width, 'h': im.height, 'w0': size0[0], 'h0': size0[1]}))
 else:
-    tile, cols, labels, srcs = int(sys.argv[3]), int(sys.argv[4]), json.loads(sys.argv[5]), sys.argv[6:]
+    # v0.9.8: start — номер первой картинки, чтобы номера на сетке совпадали с номерами в списке.
+    tile, cols, start, labels, srcs = int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), json.loads(sys.argv[6]), sys.argv[7:]
     label_h = 18
     rows = math.ceil(len(srcs) / cols)
     sheet = Image.new('RGB', (cols * tile, rows * (tile + label_h)), 'white')
@@ -92,7 +96,7 @@ else:
             bad.append(i + 1)
             draw.rectangle([x + 3, y + 3, x + tile - 4, y + tile - 4], outline='#c00')
             draw.text((x + 8, y + tile // 2), 'не открылось', fill='#c00', font=font)
-        text = str(i + 1) + '. ' + labels[i]
+        text = str(start + i) + '. ' + labels[i]
         while len(text) > 4 and draw.textlength(text, font=font) > tile - 6: text = text[:-2] + '…'
         draw.text((x + 3, y + tile + 2), text, fill='black', font=font)
     path = out + '.jpg'
@@ -130,7 +134,7 @@ function cleanupCache() {
   try {
     for (const name of readdirSync(cacheRoot)) {
       const full = join(cacheRoot, name)
-      if (lstatSync(full).mtimeMs < border) rmSync(full, { force: true })
+      if (lstatSync(full).mtimeMs < border) rmSync(full, { recursive: true, force: true })
     }
   } catch { /* кэша ещё нет */ }
 }
@@ -171,8 +175,22 @@ export async function prepareModelImage(path: string, size: ImageSize = 'normal'
     const data = readFileSync(join(cacheRoot, key + (cached.mime === 'image/png' ? '.png' : '.jpg')))
     return { ...cached, data: data.toString('base64'), bytes: data.length }
   } catch { /* нет в кэше */ }
+  // v0.9.8: HEIC сначала переводится в JPEG (PIL его не читает), дальше — как обычное фото.
+  let source = path
+  let heicTemp = ''
+  if (isHeicName(path)) {
+    mkdirSync(cacheRoot, { recursive: true, mode: 0o700 })
+    heicTemp = mkdtempSync(join(cacheRoot, 'heic-'))
+    source = join(heicTemp, 'source.jpg')
+    try {
+      await heicToJpeg(path, source)
+    } catch (error) {
+      rmSync(heicTemp, { recursive: true, force: true })
+      throw error
+    }
+  }
   try {
-    const { meta, data } = await runScript([path], inputs => ['one', 'out/image', String(side), inputs[0]!], 120)
+    const { meta, data } = await runScript([source], inputs => ['one', 'out/image', String(side), inputs[0]!], 120)
     const image: Omit<ModelImage, 'data'> = {
       mime: meta.file.endsWith('.png') ? 'image/png' : 'image/jpeg',
       width: meta.w, height: meta.h, sourceWidth: meta.w0 ?? meta.w, sourceHeight: meta.h0 ?? meta.h, bytes: data.length,
@@ -196,6 +214,8 @@ export async function prepareModelImage(path: string, size: ImageSize = 'normal'
     throw new Error(/DecompressionBomb|exceeds limit/i.test(text)
       ? 'Картинка больше 120 мегапикселей — уменьши её FolderConvert (convert, width).'
       : /cannot identify|UnidentifiedImage/i.test(text) ? 'Содержимое не похоже на картинку.' : 'Не удалось подготовить картинку: ' + text.slice(0, 200))
+  } finally {
+    if (heicTemp) rmSync(heicTemp, { recursive: true, force: true })
   }
 }
 
@@ -235,16 +255,82 @@ export function listFolderImages(dir: string): string[] {
     .sort((a, b) => basename(a).localeCompare(basename(b), 'ru', { numeric: true }))
 }
 
+/** Сетка из готового списка файлов (до maxSheetImages); номера на ней начинаются со start. */
+export async function contactSheet(files: string[], labels: string[], start = 1) {
+  if (!files.length || files.length > maxSheetImages) throw new Error(`В сетке от 1 до ${maxSheetImages} картинок.`)
+  const { cols, tile } = sheetLayout(files.length)
+  return runScript(files, inputs => ['sheet', 'out/sheet', String(tile), String(cols), String(start), JSON.stringify(labels), ...inputs], 300)
+}
+
+/* ---------- HEIC/HEIF (фото iPhone), v0.9.8 ---------- */
+
+const heicExtensions = new Set(['heic', 'heif', 'hif'])
+const maxHeicOutputBytes = 128 * 1024 * 1024
+
+export function isHeicName(name: string) {
+  return heicExtensions.has(extname(name).slice(1).toLowerCase())
+}
+
+/**
+ * Убрать из JPEG метаданные без перекодирования: сегменты APP1 (EXIF, XMP), APP13 (IPTC) и комментарии.
+ * APP0 (JFIF) и APP2 (цветовой профиль ICC) остаются. Если файл не похож на JPEG, он возвращается как есть.
+ */
+export function stripJpegMetadata(data: Buffer): Buffer {
+  if (data.length < 4 || data[0] !== 0xff || data[1] !== 0xd8) return data
+  const parts: Buffer[] = [data.subarray(0, 2)]
+  let pos = 2
+  while (pos + 4 <= data.length) {
+    if (data[pos] !== 0xff) return data
+    const marker = data[pos + 1]!
+    if (marker === 0xff) { pos++; continue } // заполнитель
+    if (marker === 0xda || marker === 0xd9) { parts.push(data.subarray(pos)); return Buffer.concat(parts) } // дальше сжатые данные
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { parts.push(data.subarray(pos, pos + 2)); pos += 2; continue }
+    const length = data.readUInt16BE(pos + 2)
+    if (length < 2 || pos + 2 + length > data.length) return data
+    const drop = marker === 0xe1 || marker === 0xed || marker === 0xfe
+    if (!drop) parts.push(data.subarray(pos, pos + 2 + length))
+    pos += 2 + length
+  }
+  return data
+}
+
+/**
+ * HEIC → JPEG в полном размере через heif-convert (libheif) в песочнице. Поворот из HEIC применяется,
+ * тег поворота в EXIF libheif сбрасывает, так что второй раз фото не повернётся. Результат — новый файл dest.
+ */
+export async function heicToJpeg(source: string, dest: string, quality = 90): Promise<void> {
+  const stage = createFilesStage([source])
+  try {
+    await runFileSandbox(stage, 'heif-convert', ['--quiet', '-q', String(quality), stage.inputs[0]!, join(stage.out, 'page.jpg')], { seconds: 120 })
+    // В HEIC может быть несколько снимков (page-1.jpg, page-2.jpg…): берём первый.
+    const made = readdirSync(stage.out).filter(name => /^page(-\d+)?\.jpg$/.test(name))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+    if (!made.length) throw new Error('heif-convert не создал файл')
+    const result = join(stage.out, made[0]!)
+    const info = lstatSync(result)
+    if (!info.isFile() || info.size > maxHeicOutputBytes) throw new Error('неожиданный результат heif-convert')
+    // EXIF (в нём может быть геолокация) в промежуточный JPEG не пишем: файл лежит на диске до 30 дней.
+    writeFileSync(dest, stripJpegMetadata(readFileSync(result)), { flag: 'wx', mode: 0o644 })
+    chmodSync(dest, 0o644)
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error)
+    throw new Error(/ENOENT|not found/i.test(text) && !/page/.test(text)
+      ? 'HEIC не перевести: на сервере нет heif-convert (пакет libheif-examples).'
+      : 'HEIC не удалось перевести в JPEG: ' + text.slice(0, 200))
+  } finally {
+    stage.done()
+  }
+}
+
 export async function folderContactSheet(owner: FolderOwner, folders: string[], input: unknown, start = 1, limit = 36) {
   const { path: dir } = resolveInFolders(owner, folders, input)
   if (!lstatSync(dir).isDirectory()) throw new Error('Укажи папку с картинками.')
   const all = listFolderImages(dir)
-  if (!all.length) throw new Error('В папке нет картинок (png, jpg, gif, webp, bmp, tif). HEIC сначала переведи в jpg (FolderConvert).')
+  if (!all.length) throw new Error('В папке нет картинок (png, jpg, gif, webp, bmp, tif). Фото HEIC сетка не берёт: '
+    + 'их открывает FolderRead, а архив с HEIC сервер готовит сам при отправке.')
   const from = Math.min(Math.max(1, start), all.length)
   const files = all.slice(from - 1, from - 1 + Math.min(limit, maxSheetImages))
-  const { cols, tile } = sheetLayout(files.length)
-  const labels = files.map(file => basename(file))
-  const { meta, data } = await runScript(files, inputs => ['sheet', 'out/sheet', String(tile), String(cols), JSON.stringify(labels), ...inputs], 300)
+  const { meta, data } = await contactSheet(files, files.map(file => basename(file)), from)
   const to = from + files.length - 1
   const lines = files.map((file, index) => `${from + index}. ${basename(file)}`)
   let text = `Превью-сетка ${dir}: картинки ${from}–${to} из ${all.length} (номер на сетке = номер в списке), `

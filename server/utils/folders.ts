@@ -368,13 +368,16 @@ const archiveSuffix = /\.(tar\.gz|tar\.xz|tar\.bz2|tar\.zst|tgz|txz|tbz2?|zip|ta
  * до записи по заголовкам и ещё раз по фактически записанным байтам (защита от zip-бомб).
  */
 const extractScript = String.raw`
-import sys, os, zipfile, tarfile, gzip, stat
+import sys, os, zipfile, tarfile, gzip, stat, unicodedata
 src, dest, maxfiles, maxbytes = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 os.umask(0o022)
 def fail(m):
     print(m, file=sys.stderr); sys.exit(2)
 state = {'files': 0, 'bytes': 0, 'skipped': 0}
 def rel(name):
+    # macOS пишет имена в разложенной форме Unicode (NFD: «Й» = «И» + U+0306). Модель набирает пути в NFC,
+    # и такой путь не находится — приводим к NFC (v0.9.8).
+    name = unicodedata.normalize('NFC', name)
     parts = [p for p in name.replace('\\', '/').split('/') if p not in ('', '.')]
     if not parts or any(p == '..' or '\0' in p for p in parts): return None
     return os.path.join(dest, *parts)
@@ -393,6 +396,16 @@ def copy(reader, out):
             w.write(b)
     state['files'] += 1
     if state['files'] > maxfiles: fail('too-many')
+def zipname(i):
+    # Без флага UTF-8 (бит 11) zipfile читает имя как cp437. Архиватор macOS пишет UTF-8 без флага,
+    # русские архиваторы под Windows пишут cp866. Восстанавливаем исходные байты и пробуем по порядку.
+    if i.flag_bits & 0x800: return i.filename
+    try: raw = i.filename.encode('cp437')
+    except UnicodeEncodeError: return i.filename
+    try: return raw.decode('utf-8')
+    except UnicodeDecodeError: pass
+    try: return raw.decode('cp866')
+    except UnicodeDecodeError: return i.filename
 os.mkdir(dest, 0o755)
 if zipfile.is_zipfile(src):
     with zipfile.ZipFile(src) as z:
@@ -400,7 +413,7 @@ if zipfile.is_zipfile(src):
         if len(infos) > maxfiles: fail('too-many')
         if sum(i.file_size for i in infos) > maxbytes: fail('too-big')
         for i in infos:
-            out = rel(i.filename)
+            out = rel(zipname(i))
             if out is None or stat.S_ISLNK(i.external_attr >> 16):
                 state['skipped'] += 1; continue
             if i.is_dir(): os.makedirs(out, exist_ok=True); continue
@@ -468,6 +481,18 @@ export async function folderExtract(owner: FolderOwner, folders: string[], input
     }
     target = resolveInFolders(owner, folders, target, true).path
   }
+  const result = await extractArchive(archive, target, password)
+  return `Распаковано${result.via} в ${target}: файлов ${result.files}, `
+    + `${(result.bytes / 1024 / 1024).toFixed(1)} МБ` + (result.skipped ? `, пропущено записей ${result.skipped} (ссылки, опасные пути, дубликаты)` : '')
+    + '.\n' + folderList(owner, folders, target, 2)
+}
+
+/**
+ * Распаковать архив в новую папку target (её ещё не должно быть). Общая часть FolderExtract и
+ * конвейера вложений (v0.9.8, archive-pipeline.ts): лимиты, 1 ГБ запаса на диске, 7-Zip для остальных форматов.
+ */
+export async function extractArchive(archive: string, target: string, password?: string) {
+  if (existsSync(target) || isLink(target)) throw new Error('Папка назначения уже существует: укажите новую.')
   const parent = dirname(target)
   if (!existsSync(parent)) mkdirSync(parent, { recursive: true })
   if (realpathSync(parent) !== parent) throw new Error('Путь изменился во время распаковки.')
@@ -476,13 +501,10 @@ export async function folderExtract(owner: FolderOwner, folders: string[], input
   const free = Number(disk.bavail) * Number(disk.bsize) - 1024 * 1024 * 1024
   const limit = Math.min(maxExtractBytes, free)
   if (limit < 1024 * 1024) throw new Error('На диске мало места для распаковки.')
-  const report = (files = 0, bytes = 0, skipped = 0, via = '') => `Распаковано${via} в ${target}: файлов ${files}, `
-    + `${(bytes / 1024 / 1024).toFixed(1)} МБ` + (skipped ? `, пропущено записей ${skipped} (ссылки, опасные пути, дубликаты)` : '')
-    + '.\n' + folderList(owner, folders, target, 2)
   if (!password) {
     try {
-      const [files, bytes, skipped] = (await runExtract(archive, target, limit)).split(/\s+/).map(Number)
-      return report(files, bytes, skipped)
+      const [files = 0, bytes = 0, skipped = 0] = (await runExtract(archive, target, limit)).split(/\s+/).map(Number)
+      return { files, bytes, skipped, via: '' }
     } catch (error) {
       rmSync(target, { recursive: true, force: true })
       if (!(error as { fallback?: boolean }).fallback) throw error
@@ -491,12 +513,13 @@ export async function folderExtract(owner: FolderOwner, folders: string[], input
   // 7z, rar, iso, cab, xz/bz2, зашифрованные архивы — через 7-Zip в песочнице (file-tools.ts).
   const { extractWith7z } = await import('./file-tools')
   const result = await extractWith7z(archive, target, limit, maxExtractFiles, password)
-  return report(result.files, result.bytes, result.skipped, ' (7-Zip)')
+  return { ...result, via: ' (7-Zip)' }
 }
 
 /* ---------- Картинки для просмотра моделью (FolderRead) ---------- */
 
-const imageTypes = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff'])
+// v0.9.8: heic/heif — model-images.ts переводит их в JPEG перед сжатием.
+const imageTypes = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'tif', 'tiff', 'heic', 'heif', 'hif'])
 
 /**
  * Картинка из разрешённой папки для показа модели: путь и тип по содержимому, иначе undefined.
@@ -515,8 +538,9 @@ export function folderImage(owner: FolderOwner, folders: string[], input: unknow
       : head.subarray(0, 4).toString('latin1') === 'GIF8' ? 'image/gif'
         : head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP' ? 'image/webp'
           : head.subarray(0, 2).toString('latin1') === 'BM' ? 'image/bmp'
-            : /^(II\*\0|MM\0\*)$/.test(head.subarray(0, 4).toString('latin1')) ? 'image/tiff' : ''
-  if (!mime) throw new Error('Содержимое не похоже на png, jpg, gif, webp, bmp или tif.')
+            : /^(II\*\0|MM\0\*)$/.test(head.subarray(0, 4).toString('latin1')) ? 'image/tiff'
+              : head.subarray(4, 8).toString('latin1') === 'ftyp' ? 'image/heic' : ''
+  if (!mime) throw new Error('Содержимое не похоже на png, jpg, gif, webp, bmp, tif или heic.')
   return { path, mime }
 }
 
